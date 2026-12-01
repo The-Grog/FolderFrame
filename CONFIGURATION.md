@@ -283,7 +283,8 @@ Omitted settings retain the lower-priority value.
 | `source` | First configured source | A configured source ID |
 | `album` | `""` (source root) | Folder path within that source, e.g. `"Family/2026"` |
 | `view` | `"folders"` | `"folders"` or `"all"` |
-| `sort` | `"filename"` | `"newest"`, `"oldest"`, or `"filename"` |
+| `sort` | `"filename"` | File order: `"filename"`, `"filename-desc"`, `"oldest"`, or `"newest"` |
+| `folderSort` | `"filename"` | Folder order: `"filename"`, `"filename-desc"`, `"oldest"`, or `"newest"` |
 | `sortDateSource` | `"mtime"` | `"mtime"`, or `"capture"` to prefer EXIF capture date with mtime fallback |
 | `autoplay` | `false` | Boolean: start slideshow and enter viewer |
 | `controls` | `true` | Boolean: false opens a controls-free viewer; pair with autoplay for a slideshow |
@@ -372,7 +373,8 @@ or tv=1 URLs still apply on reload; use tv=0 to override them.
 | `source=ID` | Select a configured source |
 | `album=Family/2026` | Select an album within the source |
 | `view=folders` or `view=all` | Album browsing or recursive media view |
-| `sort=newest`, `sort=oldest`, or `sort=filename` | Media order; default filename |
+| `sort=filename`, `sort=filename-desc`, `sort=oldest`, or `sort=newest` | File order, default `filename` |
+| `folderSort=filename`, `folderSort=filename-desc`, `folderSort=oldest`, or `folderSort=newest` | Folder order, default `filename` |
 | `sortDate=mtime` or `sortDate=capture` | Date source used by Newest/Oldest |
 | `autoplay=1` or `autoplay=0` | Start playing or paused |
 | `controls=1` or `controls=0` | Show controls or use the controls-free viewer |
@@ -397,22 +399,21 @@ literal `&` or `#` characters as `%26` or `%23` in album names.
 
 ## Sorting defaults
 
-The gallery button between By Folder and Auto Refresh displays the active sort
-and cycles Newest → Oldest → Filename. Set `sort` under `defaults` for both
-profiles, or override it independently in `index` and `embed`. For example,
-this complete minimal config uses oldest first in index and filenames in embed:
+Folder Sort and File Sort independently cycle `#–Z`, `Z–#`, `Date ↑` (oldest
+first), and `Date ↓` (newest first). Both settings can be set under `defaults`
+or overridden in `index` and `embed`. This example shows date-prefixed folders
+in descending name order and photos within each folder from oldest to newest.
 
 ```json
 {
-  "defaults": { "sort": "newest" },
-  "index": { "sort": "oldest" },
+  "defaults": { "folderSort": "filename-desc", "sort": "oldest" },
   "embed": { "sort": "filename", "rememberPreferences": false }
 }
 ```
 
 Merge these settings into your existing file to retain any custom sources.
 Saved preferences override config when enabled; use `?remember=0` to test
-defaults, or `?sort=newest` for an explicit override.
+defaults, or `?folderSort=filename-desc&sort=oldest` for explicit overrides.
 
 `sortDateSource: "capture"` uses optional `captureDate` values from the
 persistent manifest for images. Videos, images without usable EXIF dates, and
@@ -426,21 +427,29 @@ scan; existing libraries need a new scan to backfill GPS after enabling it.
 option alters EXIF in original media. `showGps:false` hides Location in the
 viewer but does not remove it from sidecars.
 
-Newest/Oldest use the server's HTTP Last-Modified timestamp in the default
-`"mtime"` date-source mode. Capture mode prefers manifest EXIF capture time
-for images and uses Last-Modified as its fallback. Files without valid effective
-dates sort last by filename in both modes; ties also use natural filename order
-(2 before 10).
-Album folders stay first, sorted by name; album cover selection stays
-filename-based. Non-shuffled slideshows follow the selected media order.
+Newest/Oldest use file modification time in the default `"mtime"` mode.
+Capture mode prefers manifest EXIF capture time for images, then uses file
+modification time. FolderFrame uses loaded manifest dates first and checks HTTP
+`Last-Modified` when it needs a fallback. Files without usable dates sort last.
+Ties use natural filename order (2 before 10).
+Album folders stay first and follow `folderSort`. Folder date modes use the
+directory's own modification time. Adding or removing entries can change it.
+Generated manifests provide folder dates without requests to each folder.
+For older manifests, rerun the generator normally to populate dates for albums
+at the source root. Directory listing mode reads folders' `Last-Modified`
+headers where the server supplies them. Missing dates sort last, and ties use
+natural name order. Album cover selection stays filename-based. Non-shuffled
+slideshows follow File Sort.
 
-Date lookup uses HEAD requests (no media bodies), up to four concurrently,
+Each date lookup pass uses HEAD requests (no media bodies), up to four concurrently,
 with an eight-second budget for each metadata pass. Missing, failed, blocked,
-or timed-out dates fall back to filename order. Metadata is cached in localStorage
+or timed-out dates sort last by name. HTTP file dates are cached in localStorage
 for 24 hours, capped at 2,000 entries per app location/source. Oldest checked
 entries are evicted first. Index and embed share the same source cache; other
-sources use separate keys. Refresh bypasses the cache when date sorting
-is selected. Filename mode skips metadata loading and HEAD requests entirely.
+sources use separate keys. Loaded manifest dates stay available for the current
+gallery even after the HTTP cache expires. Refresh reloads the manifest and
+bypasses the cache for HTTP date lookups. Name sorts skip date lookups for their
+respective items.
 
 The cache survives reloads/browser restarts, retaining dates and media URLs,
 not image data. Missing dates are cached too; Refresh can retry them.

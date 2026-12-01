@@ -785,6 +785,9 @@ button, select, .media-error-actions a { touch-action:manipulation; }
 .grid-options { margin-left:0; }
 .grid-options-menu { width:205px; }
 .grid-options-menu .btn { width:100%; justify-content:flex-start; }
+.grid-sort-caption { display:none; }
+.grid-options-menu .grid-sort-caption { display:inline; }
+.grid-options-menu .grid-sort-order { margin-inline-start:auto; }
 
 /*
  * Mobile grid browse bar (≤700px only):

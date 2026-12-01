@@ -977,6 +977,8 @@ def write_manifest(media_root: Path, thumb_root: Optional[Path], manifest_path: 
         relative_chunk = f"{chunk_directory.name}/{chunk_name}"
         live_chunk_files.add(chunk_path.resolve())
         chunks[top_folder] = {"file": relative_chunk, "directories": len(directories)}
+        if top_folder in directories:
+            chunks[top_folder]["mtimeNs"] = directories[top_folder]["mtimeNs"]
 
     for old_chunk in chunk_directory.glob("*.json"):
         if old_chunk.resolve() not in live_chunk_files:

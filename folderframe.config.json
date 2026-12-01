@@ -12,6 +12,7 @@
     "album": "",
     "view": "folders",
     "sort": "filename",
+    "folderSort": "filename",
     "sortDateSource": "mtime",
     "interval": 5,
     "imageMode": "fit",

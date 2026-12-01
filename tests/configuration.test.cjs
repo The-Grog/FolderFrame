@@ -366,8 +366,10 @@ test('refresh uses current identity at completion and replaces only confirmed mi
 });
 
 test('partial recursive scan keeps successful media and previous files below failed folders', async () => {
-    const app = await boot({ search: '?autoplay=1' });
-    vm.runInContext("galleryViewMode = 'all'; mediaFiles = ['https://example.test/frame/photos/Bad/old.jpg']; showMedia(0)", app.context);
+    const app = await boot({ search: '?autoplay=1&view=all' });
+    app.context.scanDirectory = async folder => folder === '' ? { filePaths: [], folderNames: ['Bad'] }
+        : { filePaths: ['https://example.test/frame/photos/Bad/old.jpg'], folderNames: [] };
+    await vm.runInContext('loadGallery({ silent: true })', app.context);
     const id = vm.runInContext('mediaLoadId', app.context);
     app.context.scanDirectory = async folder => {
         if (folder === 'Bad') throw Object.assign(new Error('HTTP 404'), { name: 'HTTPError', status: 404 });
@@ -949,13 +951,16 @@ test('date sorts use Last-Modified, tie by filename, and keep missing dates last
     app.context.sortFiles = Object.keys(dates).map(name => 'https://example.test/' + name);
     const names = files => Array.from(files, url => url.split('/').pop());
     const newest = await vm.runInContext("sortMediaFiles(sortFiles, 'newest')", app.context);
-    assert.deepEqual(names(newest), ['new.jpg', '2.jpg', '10.jpg', 'unknown.jpg']);
+    assert.deepEqual(names(newest.files), ['new.jpg', '2.jpg', '10.jpg', 'unknown.jpg']);
+    assert.equal(newest.missingCount, 1);
     const oldest = await vm.runInContext("sortMediaFiles(sortFiles, 'oldest')", app.context);
-    assert.deepEqual(names(oldest), ['2.jpg', '10.jpg', 'new.jpg', 'unknown.jpg']);
+    assert.deepEqual(names(oldest.files), ['2.jpg', '10.jpg', 'new.jpg', 'unknown.jpg']);
     assert.equal(calls.length, 4, 'reuses date metadata when changing sort');
     assert.ok(calls.every(method => method === 'HEAD'));
     const filenames = await vm.runInContext("sortMediaFiles(sortFiles, 'filename')", app.context);
-    assert.deepEqual(names(filenames), ['2.jpg', '10.jpg', 'new.jpg', 'unknown.jpg']);
+    assert.deepEqual(names(filenames.files), ['2.jpg', '10.jpg', 'new.jpg', 'unknown.jpg']);
+    const descending = await vm.runInContext("sortMediaFiles(sortFiles, 'filename-desc')", app.context);
+    assert.deepEqual(names(descending.files), ['unknown.jpg', 'new.jpg', '10.jpg', '2.jpg']);
     assert.equal(calls.length, 4, 'filename sort makes no metadata requests');
 });
 
@@ -976,9 +981,191 @@ test('capture-date sorting prefers image capture dates with mtime and video fall
     vm.runInContext('for (const [file, value] of captureEntries) modifiedDateCache.set(file, value)', app.context);
     app.context.captureFiles = files;
     const newest = await vm.runInContext("sortMediaFiles(captureFiles, 'newest')", app.context);
-    assert.deepEqual(Array.from(newest, url => url.split('/').pop()),
+    assert.deepEqual(Array.from(newest.files, url => url.split('/').pop()),
         ['capture-new.jpg', 'fallback.jpg', 'movie.mp4', 'capture-old.jpg', 'missing.jpg']);
-    assert.match(app.get('btn-sort').title, /capture date with file modification date fallback/);
+    assert.equal(newest.missingCount, 1);
+});
+
+test('in-place capture-date sorting keeps loaded manifest dates after the HTTP date cache expires', async () => {
+    const config = normalizeConfigCopy({ manifestPath: 'library.json', discoveryMode: 'manifest' });
+    config.defaults.sortDateSource = 'capture';
+    const old = Date.parse('2025-01-01T00:00:00Z');
+    const recent = Date.parse('2025-02-01T00:00:00Z');
+    const a = { path: 'a.jpg', mtime: recent, captureDate: old };
+    const b = { path: 'Album/b.jpg', mtime: old, captureDate: recent };
+    const index = { version: 1, root: { path: '', files: [a], folders: ['Album'] },
+        chunks: { Album: { file: 'album.json' } } };
+    const chunk = { version: 1, root: 'Album', directories: {
+        Album: { path: 'Album', files: [b], folders: [] }
+    } };
+    const headRequests = [];
+    const app = await boot({ config, search: '?view=all&sort=filename-desc', fetchHandler: async (url, options) => {
+        const path = new URL(url).pathname;
+        if (path.endsWith('/library.json')) return { ok: true, json: async () => index };
+        if (path.endsWith('/album.json')) return { ok: true, json: async () => chunk };
+        if (options.method === 'HEAD') headRequests.push(path);
+        return { ok: true, headers: { get: () => new Date(path.endsWith('/a.jpg') ? recent : old).toUTCString() } };
+    } });
+    const files = () => app.state().mediaFiles.map(url => url.split('/').pop());
+    assert.deepEqual(files(), ['b.jpg', 'a.jpg']);
+    const clock = Date.now();
+    vm.runInContext(`Date.now = () => ${clock} + DATE_CACHE_TTL + 1000; trimDateCache()`, app.context);
+    assert.equal(vm.runInContext('modifiedDateCache.size', app.context), 0);
+    const beforeSort = app.requests.length;
+    await app.get('btn-sort').listeners.click();
+    assert.equal(app.get('sort-label').textContent, 'Date ↑');
+    assert.deepEqual(files(), ['a.jpg', 'b.jpg'], 'the manifest capture order wins over the opposite mtime order');
+    assert.deepEqual(app.requests.slice(beforeSort), []);
+
+    delete a.captureDate;
+    delete b.captureDate;
+    await vm.runInContext('loadGallery({ forceCacheClear: true })', app.context);
+    assert.deepEqual(files(), ['b.jpg', 'a.jpg'], 'a refreshed manifest replaces the previous capture dates');
+    assert.deepEqual(headRequests, [], 'the refreshed manifest already supplies the fallback modification dates');
+});
+
+test('incomplete All Pics refresh restores failed subtree metadata until a successful listing replaces it', async () => {
+    const config = normalizeConfigCopy({ manifestPath: 'library.json', thumbnailPath: 'thumbs/', discoveryMode: 'manifest' });
+    config.defaults.sortDateSource = 'capture';
+    const middle = { path: 'middle.jpg', mtime: 200, thumbnailPath: 'custom/middle-before.webp' };
+    const root = { path: '', folders: ['Problem', 'Healthy'], files: [middle] };
+    const index = { version: 1, root, chunks: { Problem: { file: 'problem.json' }, Healthy: { file: 'healthy.json' } } };
+    const photo = { path: 'Problem/Leaf/kept.jpg', captureDate: 100, mtime: 400,
+        thumbnailPath: 'custom/kept.webp', exifPath: 'exif.d/kept.json' };
+    const video = { path: 'Problem/Leaf/clip.mp4', mtime: 250, thumbnailPath: 'custom/clip-poster.webp', duration: 65 };
+    const leaf = { path: 'Problem/Leaf', folders: [], files: [photo, video] };
+    const problem = { version: 1, root: 'Problem', directories: {
+        Problem: { path: 'Problem', folders: ['Leaf'], files: [] }, 'Problem/Leaf': leaf
+    } };
+    const healthyAlbum = { path: 'Healthy', folders: [], files: [{ path: 'Healthy/gone.jpg', mtime: 300 }] };
+    const healthy = { version: 1, root: 'Healthy', directories: { Healthy: healthyAlbum } };
+    let problemAvailable = true;
+    const heads = [];
+    const sidecars = [];
+    const app = await boot({ config, search: '?view=all&sort=oldest', fetchHandler: async (url, options) => {
+        const path = new URL(url).pathname;
+        if (path.endsWith('/library.json')) return { ok: true, json: async () => index };
+        if (path.endsWith('/problem.json')) return { ok: problemAvailable, status: 503, json: async () => problem };
+        if (path.endsWith('/healthy.json')) return { ok: true, json: async () => healthy };
+        if (path.endsWith('/exif.d/kept.json')) {
+            sidecars.push(url);
+            return { ok: true, json: async () => ({ cameraMake: 'Recovered Camera' }) };
+        }
+        if (options.method === 'HEAD') heads.push(path);
+        return { ok: false, status: 503 };
+    } });
+    const tiles = () => app.get('thumbnail-grid').children.find(child => child.className === 'virtual-window').children;
+    const displayed = () => tiles().map(tile => tile.attributes['aria-label']);
+    const img = path => `https://example.test/frame/thumbs/${path}`;
+    const videoLabel = 'Open clip.mp4, duration 1 minute 5 seconds';
+    const refresh = () => app.get('btn-refresh-grid').listeners.click();
+    app.context.queueNativeImageSource = (element, source) => { element.src = source; };
+    assert.deepEqual(displayed(), ['Open kept.jpg', 'Open middle.jpg', videoLabel, 'Open gone.jpg']);
+    problemAvailable = false;
+    healthyAlbum.files = [];
+    middle.thumbnailPath = 'custom/middle-after.webp';
+    await refresh();
+    assert.deepEqual(displayed(), ['Open kept.jpg', 'Open middle.jpg', videoLabel]);
+    assert.match(app.get('scan-failure-text').textContent, /Problem/);
+    assert.deepEqual(heads, [], 'retained files keep their manifest dates');
+    assert.equal(tiles()[0].mediaElement.src, img('custom/kept.webp'));
+    assert.equal(tiles()[1].mediaElement.src, img('custom/middle-after.webp'), 'the healthy sibling uses its current thumbnail');
+    assert.equal(tiles()[2].mediaElement.src, img('custom/clip-poster.webp'));
+    assert.equal(tiles()[2].querySelectorAll('.video-duration-badge')[0].textContent, '1:05');
+    vm.runInContext('enterFullScreenViewer(0)', app.context);
+    assert.equal(app.get('btn-photo-info').hidden, false);
+    app.get('btn-photo-info').listeners.click();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(sidecars, ['https://example.test/frame/exif.d/kept.json']);
+    assert.equal(app.get('photo-info-content').children[0].children[1].textContent, 'Recovered Camera');
+    app.get('btn-show-grid').listeners.click();
+
+    problemAvailable = true;
+    leaf.files = [
+        { path: photo.path, mtime: photo.mtime, captureDate: photo.captureDate, thumbnailPath: 'new/kept.webp' },
+        { path: video.path, mtime: video.mtime, thumbnailPath: 'new/clip-poster.webp' }
+    ];
+    await refresh();
+    assert.deepEqual(displayed(), ['Open kept.jpg', 'Open middle.jpg', 'Open clip.mp4']);
+    assert.equal(tiles()[0].mediaElement.src, img('new/kept.webp'));
+    assert.equal(tiles()[2].mediaElement.src, img('new/clip-poster.webp'));
+    assert.equal(tiles()[2].querySelectorAll('.video-duration-badge').length, 0);
+    vm.runInContext('enterFullScreenViewer(0)', app.context);
+    assert.equal(app.get('btn-photo-info').hidden, true, 'the healthy manifest removed the sidecar');
+    app.get('btn-show-grid').listeners.click();
+
+    leaf.files = [];
+    await refresh();
+    assert.deepEqual(displayed(), ['Open middle.jpg']);
+    assert.equal(app.get('scan-failures').hidden, true);
+
+    leaf.files = [photo, video];
+    await refresh();
+    assert.deepEqual(displayed(), ['Open kept.jpg', 'Open middle.jpg', videoLabel]);
+    delete problem.directories['Problem/Leaf'];
+    await vm.runInContext("navigateToFolder('Problem')", app.context);
+    assert.deepEqual(displayed(), [], 'an overlapping failed descendant in a new album cannot inherit old files');
+
+    problem.directories['Problem/Leaf'] = leaf;
+    await vm.runInContext("navigateToFolder('')", app.context);
+    assert.deepEqual(displayed(), ['Open kept.jpg', 'Open middle.jpg', videoLabel]);
+    await app.get('btn-view-mode').listeners.click();
+    assert.deepEqual(displayed(), ['Open middle.jpg'], 'By Folder has only the files from its own view');
+    problemAvailable = false;
+    await app.get('btn-view-mode').listeners.click();
+    assert.deepEqual(displayed(), ['Open middle.jpg'], 'returning to All Pics cannot resurrect another view’s files');
+});
+
+test('only undated manifest files use HEAD, and completed fallbacks are cached', async () => {
+    for (const succeeds of [true, false]) {
+        const config = normalizeConfigCopy({ manifestPath: 'library.json', discoveryMode: 'manifest' });
+        const index = { version: 1, chunks: {}, root: { path: '', folders: [], files: [
+            { path: 'indexed.jpg', mtime: Date.parse('2025-02-01T00:00:00Z') },
+            { path: 'undated.jpg', captureDate: Date.parse('2025-03-01T00:00:00Z') }
+        ] } };
+        const heads = [];
+        const fetchHandler = async (url, options) => {
+            const path = new URL(url).pathname;
+            if (path.endsWith('/library.json')) return { ok: true, json: async () => index };
+            if (options.method === 'HEAD') heads.push(path);
+            return { ok: succeeds, headers: { get: () => 'Wed, 01 Jan 2025 00:00:00 GMT' } };
+        };
+        const app = await boot({ config, search: '?sort=filename-desc', fetchHandler });
+        await app.get('btn-sort').listeners.click();
+        assert.deepEqual(app.state().mediaFiles.map(url => url.split('/').pop()), succeeds
+            ? ['undated.jpg', 'indexed.jpg'] : ['indexed.jpg', 'undated.jpg']);
+        assert.deepEqual(heads, ['/frame/photos/undated.jpg']);
+        assert.match(app.get('btn-sort').title, succeeds ? /0 files without usable dates/ : /1 file without a usable date/);
+        await boot({ config, search: '?sort=oldest', fetchHandler, initialStorage: app.saved });
+        assert.deepEqual(heads, ['/frame/photos/undated.jpg'], 'reloading the manifest retains the completed HTTP lookup');
+    }
+});
+
+test('large manifest listings leave cache capacity for successful and failed HEAD lookups', async () => {
+    const config = normalizeConfigCopy({ manifestPath: 'library.json', discoveryMode: 'manifest' });
+    const dated = Date.parse('2025-02-01T00:00:00Z');
+    const files = Array.from({ length: 2001 }, (_, i) => ({ path: `${i + 1}.jpg`, mtime: dated }));
+    const index = { version: 1, chunks: {}, root: { path: '', folders: [], files: [...files, { path: 'undated.jpg' }] } };
+    for (const succeeds of [true, false]) {
+        const heads = [];
+        const fetchHandler = async (url, options) => {
+            if (new URL(url).pathname.endsWith('/library.json')) return { ok: true, json: async () => index };
+            assert.equal(options.method, 'HEAD');
+            heads.push(url);
+            return { ok: succeeds, status: succeeds ? 200 : 503, headers: { get: () => 'Wed, 01 Jan 2025 00:00:00 GMT' } };
+        };
+        const options = { config, search: '?sort=oldest', fetchHandler };
+        const url = 'https://example.test/frame/photos/undated.jpg';
+        const app = await boot(options);
+        assert.deepEqual(heads, [url]);
+        const key = vm.runInContext('dateCacheKey', app.context);
+        assert.deepEqual(JSON.parse(app.saved.get(key)).map(([file]) => file), [url]);
+        const reloaded = await boot({ ...options, initialStorage: app.saved });
+        assert.deepEqual(heads, [url]);
+        assert.equal(reloaded.state().mediaFiles[succeeds ? 0 : 2001], url);
+        await reloaded.get('btn-refresh-grid').listeners.click();
+        assert.deepEqual(heads, [url, url], 'manual Refresh retries the fallback only');
+    }
 });
 
 test('HEAD refresh preserves manifest capture date and size when mtime is unavailable', async () => {
@@ -989,22 +1176,228 @@ test('HEAD refresh preserves manifest capture date and size when mtime is unavai
     vm.runInContext('modifiedDateCache.set(captureFile, { date: 100, captureDate: 500, size: 1234, checked: Date.now() })', app.context);
     app.context.fetch = async () => { throw new Error('HEAD unavailable'); };
     const result = await vm.runInContext("sortMediaFiles([captureFile], 'newest', true)", app.context);
-    assert.deepEqual(Array.from(result), [file]);
+    assert.deepEqual(Array.from(result.files), [file]);
     assert.equal(vm.runInContext('modifiedDateCache.get(captureFile).captureDate', app.context), 500);
     assert.equal(vm.runInContext('modifiedDateCache.get(captureFile).size', app.context), 1234);
 });
 
 test('sort button cycles current label and saves choice without changing source or folder', async () => {
     const app = await boot({ search: '?album=Family' });
-    assert.equal(app.get('sort-label').textContent, 'Filename');
-    for (const [label, value] of [['Newest', 'newest'], ['Oldest', 'oldest'], ['Filename', 'filename']]) {
+    assert.equal(app.get('sort-label').textContent, '#–Z');
+    for (const [label, value] of [['Z–#', 'filename-desc'], ['Date ↑', 'oldest'], ['Date ↓', 'newest'], ['#–Z', 'filename']]) {
         await app.get('btn-sort').listeners.click();
         assert.equal(app.get('sort-label').textContent, label);
         assert.equal(vm.runInContext('sortMode', app.context), value);
         assert.equal(app.state().currentFolder, 'Family');
         assert.equal(app.get('btn-sort').disabled, false);
         assert.equal(JSON.parse(app.saved.get(vm.runInContext('preferenceKey', app.context))).sort, value);
+        assert.equal(app.get('folder-sort-label').textContent, '#–Z');
     }
+});
+
+test('the first All Pics batch uses either natural name order before descendant listings finish', async () => {
+    const root = 'https://example.test/frame/photos/';
+    const namedFiles = Array.from({ length: 317 }, (_, i) => `${root}${i + 1}.jpg`);
+    const incoming = Object.freeze([...namedFiles].sort());
+    const children = [`${root}Child/0.jpg`, `${root}Child/1000.jpg`];
+    for (const mode of ['filename', 'filename-desc']) {
+        const app = await boot({ search: `?sort=${mode}` });
+        app.context.incomingFiles = incoming;
+        const rootFiles = vm.runInContext('Object.freeze([...incomingFiles])', app.context);
+        vm.runInContext(`
+            globalThis.previewSortLengths = [];
+            const originalSort = Array.prototype.sort;
+            Array.prototype.sort = function (compare) {
+                previewSortLengths.push(this.length);
+                return originalSort.call(this, compare);
+            };
+        `, app.context);
+        const descending = mode === 'filename-desc';
+        let startChild, finishChild;
+        const childStarted = new Promise(resolve => { startChild = resolve; });
+        const childListing = new Promise(resolve => { finishChild = resolve; });
+        app.context.scanDirectory = async (folder, options) => {
+            options.onDiscovery?.('manifest');
+            if (!folder) return { filePaths: rootFiles, folderNames: ['Child'] };
+            startChild();
+            await childListing;
+            return { filePaths: children, folderNames: [] };
+        };
+        const loading = vm.runInContext("galleryViewMode = 'all'; loadGallery()", app.context);
+        await childStarted;
+        try {
+            const expected = descending ? [...namedFiles].reverse() : namedFiles;
+            assert.deepEqual(app.state().mediaFiles, expected.slice(0, 100));
+            assert.ok(app.context.previewSortLengths.includes(100));
+            assert.ok(app.context.previewSortLengths.every(length => length <= 100),
+                'the first render sorts at most the preview batch');
+            const window = app.get('thumbnail-grid').children.find(child => child.className === 'virtual-window');
+            assert.equal(window.children[0].attributes['aria-label'], `Open ${descending ? 317 : 1}.jpg`);
+        } finally {
+            finishChild();
+            await loading;
+        }
+        const expected = [children[0], ...namedFiles, children[1]];
+        assert.deepEqual(app.state().mediaFiles, descending ? expected.reverse() : expected);
+    }
+});
+
+test('filename sorting keeps natural numeric order and uses the full URL to break case-insensitive ties', async () => {
+    const app = await boot();
+    const tied = ['two/Photo02.jpg', 'zero/photo2.jpg', 'one/PHOTO2.jpg'].map(path => `https://example.test/${path}`);
+    const later = 'https://example.test/Photo10.jpg';
+    app.context.sortPaths = [tied[0], later, tied[1], tied[2]];
+    const expected = [...tied].sort((a, b) => a.localeCompare(b)).concat(later);
+    for (const [mode, order] of [['filename', expected], ['filename-desc', [...expected].reverse()]]) {
+        const result = vm.runInContext(`firstFilesByName(sortPaths, '${mode}')`, app.context);
+        assert.deepEqual(Array.from(result), order);
+    }
+});
+
+test('file date tooltip follows completed results, survives Folder Sort, and clears in name mode', async () => {
+    const app = await boot({ search: '?sort=filename-desc' });
+    const root = 'https://example.test/frame/photos/';
+    app.context.scanDirectory = async folder => folder
+        ? { filePaths: [`${root}${folder}/cover.jpg`], folderNames: [] }
+        : { filePaths: [`${root}a.jpg`, `${root}b.jpg`], folderNames: ['Album'] };
+    let bHasDate = false;
+    app.context.fetch = async url => ({ ok: true, headers: { get: () =>
+        bHasDate || url.endsWith('/a.jpg') ? 'Wed, 01 Jan 2025 00:00:00 GMT' : null } });
+    await vm.runInContext('loadGallery({ preserveView: false })', app.context);
+    const fileSort = app.get('btn-sort');
+    await fileSort.listeners.click();
+    assert.equal(app.get('sort-label').textContent, 'Date ↑');
+    assert.match(fileSort.title, /1 file without a usable date sorts last/);
+    const tooltip = fileSort.title;
+    await app.get('btn-folder-sort').listeners.click();
+    assert.equal(fileSort.title, tooltip);
+
+    bHasDate = true;
+    await vm.runInContext('loadGallery({ forceCacheClear: true })', app.context);
+    assert.match(fileSort.title, /0 files without usable dates sort last/);
+    await fileSort.listeners.click();
+    await fileSort.listeners.click();
+    assert.equal(app.get('sort-label').textContent, '#–Z');
+    assert.doesNotMatch(fileSort.title, /without usable dates|without a usable date/);
+});
+
+test('name sorts keep the other list and its tiles without fresh listings or date requests', async () => {
+    const app = await boot();
+    const root = 'https://example.test/frame/photos/';
+    const files = [`${root}2.jpg`, `${root}10.jpg`];
+    const folders = ['2', '10'];
+    const requests = [];
+    app.context.scanDirectory = async (folder, options) => {
+        requests.push(`LIST ${folder}`);
+        options?.onDiscovery?.('directory');
+        return folder ? { filePaths: [`${root}${folder}/cover.jpg`], folderNames: [] }
+            : { filePaths: files, folderNames: folders };
+    };
+    app.context.fetch = async (url, options) => {
+        requests.push(`${options.method} ${url}`);
+        return { ok: true, headers: { get: () => url.includes('/10')
+            ? 'Thu, 02 Jan 2025 00:00:00 GMT' : 'Wed, 01 Jan 2025 00:00:00 GMT' } };
+    };
+    const grid = app.get('thumbnail-grid');
+    const albumTiles = () => grid.children.filter(child => child.dataset.albumFolder !== undefined);
+    const fileTiles = () => [...grid.children.find(child => child.className === 'virtual-window').children];
+    await vm.runInContext("folderSortMode = 'newest'; loadGallery({ preserveView: false })", app.context);
+    const beforeAlbums = albumTiles();
+    assert.deepEqual(beforeAlbums.map(tile => tile.dataset.albumFolder), ['10', '2']);
+    requests.length = 0;
+    await app.get('btn-sort').listeners.click();
+    assert.deepEqual(app.state().mediaFiles, [...files].reverse());
+    assert.deepEqual(albumTiles(), beforeAlbums);
+    assert.equal(albumTiles()[0], beforeAlbums[0]);
+    assert.deepEqual(requests, []);
+
+    await vm.runInContext("folderSortMode = 'filename'; sortMode = 'oldest'; loadGallery({ preserveView: false })", app.context);
+    vm.runInContext('modifiedDateCache.clear()', app.context);
+    const beforeFiles = fileTiles();
+    requests.length = 0;
+    await app.get('btn-folder-sort').listeners.click();
+    assert.deepEqual(albumTiles().map(tile => tile.dataset.albumFolder), ['10', '2']);
+    assert.deepEqual(app.state().mediaFiles, files);
+    assert.equal(fileTiles()[0], beforeFiles[0]);
+    assert.equal(fileTiles()[1], beforeFiles[1]);
+    assert.deepEqual(requests, []);
+});
+
+test('folder sort uses manifest dates independently at the root and inside an album', async () => {
+    const config = normalizeConfigCopy({ manifestPath: 'library.json', discoveryMode: 'manifest' });
+    const folderNames = ['2', '10', 'Missing', 'Old'];
+    const record = (path, mtimeNs, folders = [], files = []) => ({ path, mtimeNs, folders, files });
+    const files = [{ path: '10.jpg', mtime: 1 }, { path: '2.jpg', mtime: 2 }];
+    const index = { version: 1, root: record('', 1, folderNames, files), chunks: {
+        '2': { file: 'chunks/2.json', mtimeNs: 20 },
+        '10': { file: 'chunks/10.json', mtimeNs: 20 },
+        Missing: { file: 'chunks/Missing.json' }, Old: { file: 'chunks/Old.json', mtimeNs: 10 }
+    } };
+    const app = await boot({ config, search: '?sort=oldest', fetchHandler: async (url, options) => {
+        assert.notEqual(options.method, 'HEAD');
+        if (url.endsWith('/library.json')) return { ok: true, json: async () => index };
+        const name = url.split('/').pop().replace('.json', '');
+        const childNames = name === '2' ? folderNames : [];
+        const directories = { [name]: record(name, 20, childNames) };
+        for (const child of childNames) {
+            const path = `${name}/${child}`;
+            directories[path] = record(path, index.chunks[child].mtimeNs);
+        }
+        return { ok: true, json: async () => ({ version: 1, root: name, directories }) };
+    } });
+    const folders = () => Array.from(vm.runInContext('subfolders', app.context));
+    const media = () => app.state().mediaFiles.map(url => url.split('/').pop());
+    assert.deepEqual(folders(), folderNames);
+    assert.deepEqual(media(), ['10.jpg', '2.jpg']);
+    app.get('btn-grid-options').listeners.click();
+    assert.equal(app.get('grid-options-menu').hidden, false);
+    for (const [order, label, expected] of [
+        ['filename-desc', 'Z–#', ['Old', 'Missing', '10', '2']],
+        ['oldest', 'Date ↑', ['Old', '2', '10', 'Missing']],
+        ['newest', 'Date ↓', ['2', '10', 'Old', 'Missing']]
+    ]) {
+        await app.get('btn-folder-sort').listeners.click();
+        assert.equal(app.get('folder-sort-label').textContent, label);
+        assert.deepEqual(folders(), expected);
+        assert.deepEqual(media(), ['10.jpg', '2.jpg']);
+        assert.equal(app.get('grid-options-menu').hidden, false);
+        assert.equal(JSON.parse(app.saved.get(vm.runInContext('preferenceKey', app.context))).folderSort, order);
+    }
+    await vm.runInContext("navigateToFolder('2')", app.context);
+    assert.deepEqual(folders(), ['2', '10', 'Old', 'Missing']);
+    await app.get('btn-view-mode').listeners.click();
+    assert.equal(app.get('btn-folder-sort').hidden, true);
+    assert.equal(app.get('btn-sort').hidden, false);
+});
+
+test('directory folder date sort requests only the selected level and leaves unavailable dates last', async () => {
+    const app = await boot();
+    const heads = [];
+    app.context.fetch = async (url, { method }) => {
+        assert.equal(method, 'HEAD');
+        heads.push(url);
+        const time = url.endsWith('/2/') ? 'Sun, 01 Aug 2021 00:00:00 GMT' :
+            url.endsWith('/10/') ? 'Mon, 02 Aug 2021 00:00:00 GMT' : null;
+        return { ok: true, headers: { get: name => name === 'Last-Modified' ? time : null } };
+    };
+    const sort = async mode => Array.from(await vm.runInContext(
+        `sortFolderNames({folderNames: ['10', 'Missing', '2']}, 'Parent', '${mode}', new AbortController().signal)`, app.context));
+    assert.deepEqual(await sort('filename'), ['2', '10', 'Missing']);
+    assert.deepEqual(heads, []);
+    assert.deepEqual(await sort('newest'), ['10', '2', 'Missing']);
+    assert.deepEqual(heads.sort(), ['10', '2', 'Missing'].map(name => `https://example.test/frame/photos/Parent/${name}/`));
+    assert.deepEqual(await sort('oldest'), ['2', '10', 'Missing']);
+});
+
+test('folder and file sort config, saved preferences, and URL overrides are independent', () => {
+    const config = normalize({ defaults: { sort: 'oldest', folderSort: 'filename-desc' } });
+    const saved = () => JSON.stringify({ sort: 'newest', folderSort: 'oldest' });
+    const settings = api.resolveSettings(config, '?folderSort=newest&sort=filename-desc', saved).settings;
+    assert.equal(settings.sort, 'filename-desc');
+    assert.equal(settings.folderSort, 'newest');
+    assert.equal(api.resolveSettings(config, '?remember=0', saved).settings.folderSort, 'filename-desc');
+    assert.equal(api.resolveSettings(config, '', () => JSON.stringify({ sort: 'filename' })).settings.folderSort, 'filename-desc');
+    assert.throws(() => normalize({ defaults: { folderSort: 'reverse' } }), /folderSort must/);
 });
 test('refresh timing has profile defaults and validated config overrides', () => {
     for (const raw of [{}, shipped]) {
@@ -1032,6 +1425,58 @@ test('automatic refresh uses resolved timing and respects disabled refresh', asy
         assert.deepEqual(delays, [seconds * 1000]);
         vm.runInContext('autoRefreshEnabled = false; startAutoRefreshTimer()', app.context);
         assert.equal(delays.length, 1);
+    }
+});
+
+test('a pending file sort survives Auto Refresh but cancels on album navigation', async () => {
+    for (const action of ['refresh', 'navigate']) {
+        const app = await boot({ search: '?sort=filename-desc&folderSort=filename-desc', trackIntervals: true });
+        const root = 'https://example.test/frame/photos/';
+        app.context.scanDirectory = async (folder, options) => {
+            options.onDiscovery?.('directory');
+            const path = folder ? `${folder}/` : '';
+            return { folderNames: [], filePaths: [`${root}${path}2.jpg`, `${root}${path}10.jpg`] };
+        };
+        await vm.runInContext('loadGallery({ preserveView: false })', app.context);
+        assert.equal(app.get('sort-label').textContent, 'Z–#');
+        let holdStarted;
+        let heldSignal;
+        const started = new Promise(resolve => { holdStarted = resolve; });
+        app.context.fetch = async (url, options) => {
+            assert.equal(options.method, 'HEAD');
+            if (!heldSignal) {
+                heldSignal = options.signal;
+                await new Promise((_, reject) => {
+                    heldSignal.addEventListener('abort', () => reject(new Error('cancelled')), { once: true });
+                    holdStarted();
+                });
+            }
+            return { ok: true, headers: { get: () => url.endsWith('/2.jpg')
+                ? 'Wed, 01 Jan 2025 00:00:00 GMT' : 'Thu, 02 Jan 2025 00:00:00 GMT' } };
+        };
+        const sorting = app.get('btn-sort').listeners.click();
+        await started;
+        const refreshing = action === 'refresh';
+        if (refreshing) {
+            const load = vm.runInContext('loadGallery', app.context);
+            let refresh;
+            app.context.loadGallery = options => { refresh = load(options); return refresh; };
+            [...app.intervals.values()][0].fn();
+            assert.ok(refresh, 'the scheduled timer started a refresh');
+            await refresh;
+        } else {
+            await vm.runInContext("navigateToFolder('Next')", app.context);
+        }
+        await sorting;
+        assert.equal(heldSignal.aborted, true);
+        assert.equal(app.state().currentFolder, refreshing ? '' : 'Next');
+        assert.deepEqual(app.state().mediaFiles.map(url => url.split('/').pop()), refreshing
+            ? ['2.jpg', '10.jpg'] : ['10.jpg', '2.jpg']);
+        assert.equal(app.get('sort-label').textContent, refreshing ? 'Date ↑' : 'Z–#');
+        assert.equal(app.get('btn-sort').disabled, false);
+        const saved = JSON.parse(app.saved.get(vm.runInContext('preferenceKey', app.context)));
+        assert.equal(saved.sort, refreshing ? 'oldest' : 'filename-desc');
+        assert.equal(saved.folderSort, 'filename-desc');
     }
 });
 
@@ -1120,7 +1565,7 @@ test('failed date requests fall back to filenames and explicit refresh retries m
     app.context.fetch = async () => { calls++; throw new Error('HEAD blocked'); };
     app.context.sortFiles = ['https://example.test/10.jpg', 'https://example.test/2.jpg'];
     const result = await vm.runInContext("sortMediaFiles(sortFiles, 'newest')", app.context);
-    assert.equal(result[0], 'https://example.test/2.jpg');
+    assert.equal(result.files[0], 'https://example.test/2.jpg');
     await vm.runInContext("sortMediaFiles(sortFiles, 'oldest', true)", app.context);
     assert.equal(calls, 4);
 });
@@ -1140,7 +1585,7 @@ test('date lookup limits parallel requests and abort stops remaining work', asyn
     timeout();
     const result = await pending;
     assert.equal(calls, 4);
-    assert.equal(result.length, 12);
+    assert.equal(result.files.length, 12);
 });
 
 test('album preview selects the first naturally sorted image, skipping videos', async () => {
@@ -1561,7 +2006,7 @@ test('persistent manifest supplies listings, dates, sizes, and generated thumbna
         directoryRequests++;
         return { ok: true, text: async () => '' };
     } });
-    const listing = await vm.runInContext("scanDirectory('2026')", app.context);
+    const listing = await vm.runInContext("const indexedMetadata = new Map(); scanDirectory('2026', { manifestMetadata: indexedMetadata })", app.context);
     assert.deepEqual(JSON.parse(JSON.stringify(listing)), {
         filePaths: [
             'https://example.test/frame/photos/2026/photo.jpg',
@@ -1569,8 +2014,9 @@ test('persistent manifest supplies listings, dates, sizes, and generated thumbna
         ], folderNames: []
     });
     assert.equal(directoryRequests, 0);
-    assert.equal(vm.runInContext("modifiedDateCache.get('https://example.test/frame/photos/2026/photo.jpg').size", app.context), 12345);
-    assert.equal(vm.runInContext("modifiedDateCache.get('https://example.test/frame/photos/2026/photo.jpg').captureDate", app.context), 1788000000000);
+    assert.equal(vm.runInContext("indexedMetadata.get('https://example.test/frame/photos/2026/photo.jpg').size", app.context), 12345);
+    assert.equal(vm.runInContext("indexedMetadata.get('https://example.test/frame/photos/2026/photo.jpg').captureDate", app.context), 1788000000000);
+    assert.equal(vm.runInContext('modifiedDateCache.size', app.context), 0);
     assert.equal(vm.runInContext("persistentThumbnailUrl('https://example.test/frame/photos/2026/photo.jpg')", app.context),
         'https://example.test/frame/thumbs/2026/photo.jpg.webp');
     assert.equal(vm.runInContext("persistentExifUrls.get('https://example.test/frame/photos/2026/photo.jpg')", app.context),
@@ -1583,8 +2029,8 @@ test('persistent manifest supplies listings, dates, sizes, and generated thumbna
     app.context.replacementRecord = {
         path: '2026', folders: [], files: [{ path: '2026/photo.jpg', mtime: 1788177600000, size: 12345 }]
     };
-    vm.runInContext("listingFromManifest(replacementRecord, '2026')", app.context);
-    assert.equal(vm.runInContext("modifiedDateCache.get('https://example.test/frame/photos/2026/photo.jpg').captureDate", app.context), null);
+    vm.runInContext("listingFromManifest(replacementRecord, '2026', indexedMetadata)", app.context);
+    assert.equal(vm.runInContext("indexedMetadata.get('https://example.test/frame/photos/2026/photo.jpg').captureDate", app.context), null);
     assert.equal(vm.runInContext("persistentExifUrls.has('https://example.test/frame/photos/2026/photo.jpg')", app.context), false);
     assert.equal(vm.runInContext("persistentVideoDurations.has('https://example.test/frame/photos/2026/clip.mp4')", app.context), false);
 });
@@ -2718,8 +3164,9 @@ test('returning to the grid restores the original tile and scroll position after
 
 test('gallery controls refit after rotating while the photo viewer is open', async () => {
     const app = await boot();
-    const controls = ['btn-view-mode', 'btn-sort', 'btn-grid-density'];
-    const slots = ['grid-view-mode', 'grid-sort', 'grid-density'];
+    vm.runInContext("subfolders = ['Album']; renderGridView()", app.context);
+    const controls = ['btn-view-mode', 'btn-folder-sort', 'btn-sort', 'btn-grid-density'];
+    const slots = ['grid-view-mode', 'grid-folder-sort', 'grid-sort', 'grid-density'];
     let width = 740;
     const grid = app.get('grid-view-container');
     Object.defineProperty(app.get('grid-header'), 'clientWidth', {
@@ -2728,7 +3175,7 @@ test('gallery controls refit after rotating while the photo viewer is open', asy
     vm.runInContext(`
         gridHeaderMain.scrollWidth = 215;
         Object.defineProperty(gridActions, 'scrollWidth', {
-            get: () => 56 + 90 * [gridViewModeSlot, gridSortSlot, gridDensitySlot]
+            get: () => 56 + 90 * [gridViewModeSlot, gridFolderSortSlot, gridSortSlot, gridDensitySlot]
                 .filter(slot => slot.children.length > 0).length
         });
         updateGalleryHeaderLayout();
@@ -3185,13 +3632,27 @@ test('large grids render incrementally and keep a bounded media-tile DOM window'
 });
 
 test('confirmed empty albums disappear and scrolling reveals Back to Top', async () => {
-    const app = await boot();
-    const item = app.get('empty-album-item');
+    const app = await boot({ search: '?folderSort=filename-desc' });
+    const button = app.get('btn-folder-sort');
+    const slot = app.get('grid-folder-sort-slot');
+    assert.equal(button.hidden, true, 'a files-only gallery hides Folder Sort');
+    assert.equal(slot.hidden, true, 'the hidden control takes up no toolbar space');
+    assert.equal(app.get('btn-sort').hidden, false);
+    vm.runInContext("subfolders = ['Empty']; renderGridView()", app.context);
+    const item = app.get('thumbnail-grid').children.find(child => child.dataset.albumFolder === 'Empty');
+    assert.equal(button.hidden, false, 'a visible album shows Folder Sort');
     app.context.emptyAlbumItem = item;
+    const parser = app.context.DOMParser;
     app.context.DOMParser = class { parseFromString() { return { querySelectorAll: () => [] }; } };
     await vm.runInContext("loadAlbumPreview(emptyAlbumItem, 'Empty', new AbortController().signal)", app.context);
     assert.equal(item.hidden, true);
     assert.equal(item.dataset.emptyAlbum, 'true');
+    assert.equal(button.hidden, true, 'hiding the last album also hides Folder Sort');
+    assert.equal(slot.hidden, true);
+    app.context.DOMParser = parser;
+    vm.runInContext("subfolders = ['Album']; renderGridView()", app.context);
+    assert.equal(button.hidden, false);
+    assert.equal(app.get('folder-sort-label').textContent, 'Z–#', 'the saved sort survives hiding the control');
     const container = app.get('grid-view-container');
     container.scrollTop = 500;
     container.listeners.scroll();
@@ -3466,7 +3927,12 @@ async function boot({ search = '', config = shipped, configFailure = false, stor
     class Element {
         constructor() { this.style = {}; this.children = []; this.listeners = {}; this.dataset = {}; this.hidden = false; this._innerHTML = ''; this.classList = { add() {}, remove() {}, toggle() {} }; }
         addEventListener(name, fn) { this.listeners[name] = fn; }
-        querySelector() { return new Element(); }
+        querySelector(selector) {
+            if (selector === '.album-card:not([hidden])') {
+                return this.children.find(child => child.dataset.albumFolder !== undefined && !child.hidden) ?? null;
+            }
+            return new Element();
+        }
         querySelectorAll(selector) {
             const classes = selector.split(',').map(part => part.trim().replace(/^\./, ''));
             return this.children.filter(child => classes.some(name => (child.className || '').split(/\s+/).includes(name)));

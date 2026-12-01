@@ -362,6 +362,10 @@ async function loadAlbumPreview(item, folder, signal) {
             item.hidden = true;
             item.dataset.emptyAlbum = 'true';
             if (result.ignored) item.dataset.ignoredAlbum = 'true';
+            if (item.parentElement === thumbnailGrid && updateFolderSortVisibility()) {
+                updateGalleryHeaderLayout();
+                sizeOptionsMenu(gridOptionsMenu);
+            }
             finish();
             return;
         }
@@ -446,6 +450,9 @@ let refreshInterval = 60; // Seconds; resolved per index/embed profile.
 
 let mediaFiles = [];
 let subfolders = [];
+let galleryFolderDates = null;
+// Progressive previews can replace mediaFiles before a scan finishes.
+let loadedGallery = null;
 let currentFolder = '';
 let currentIndex = 0;
 let zoom = 1.0, panX = 0, panY = 0, imageRotation = 0;
@@ -460,7 +467,13 @@ let shuffleHistory = [];
 let shuffleHistoryIndex = -1;
 let galleryViewMode = 'folders'; // 'folders' or 'all'
 let sortMode = 'filename';
+let folderSortMode = 'filename';
+let pendingGallerySorts = {};
+let fileDateMissingCount = null;
 let sortDateSource = 'mtime';
+const SORT_LABELS = {
+    filename: '#–Z', 'filename-desc': 'Z–#', oldest: 'Date ↑', newest: 'Date ↓'
+};
 const GRID_DENSITY_PX = { compact: 130, comfortable: 180, spacious: 240 };
 let gridDensity = 'comfortable';
 let gridTileMinPx = GRID_DENSITY_PX.comfortable;
@@ -578,31 +591,32 @@ function validateManifestRecord(record, expectedPath) {
     return { files, folders };
 }
 
-function listingFromManifest(record, expectedPath) {
+function applyManifestAssets(file, { thumbnail, exif, duration }) {
+    if (thumbnail) persistentThumbnailUrls.set(file, thumbnail);
+    else persistentThumbnailUrls.delete(file);
+    if (exif) persistentExifUrls.set(file, exif);
+    else persistentExifUrls.delete(file);
+    if (duration) persistentVideoDurations.set(file, duration);
+    else persistentVideoDurations.delete(file);
+}
+
+function listingFromManifest(record, expectedPath, manifestMetadata) {
     const valid = validateManifestRecord(record, expectedPath);
     if (!valid) return null;
-    loadDateCache();
-    const now = Date.now();
     const filePaths = valid.files.map(entry => {
         const name = entry.path.split('/').pop();
         const folder = parentFolder(entry.path);
         const file = mediaUrlFor(name, folder);
-        modifiedDateCache.set(file, {
+        const metadata = {
             date: Number.isFinite(entry.mtime) ? entry.mtime : null,
             captureDate: Number.isFinite(entry.captureDate) ? entry.captureDate : null,
             size: Number.isFinite(entry.size) ? entry.size : null,
-            checked: now
-        });
-        const thumbnail = entry.thumbnailPath ? manifestAssetUrl(entry.thumbnailPath) : null;
-        if (thumbnail) persistentThumbnailUrls.set(file, thumbnail);
-        else persistentThumbnailUrls.delete(file);
-        const exif = entry.exifPath ? manifestSidecarUrl(entry.exifPath) : null;
-        if (exif) persistentExifUrls.set(file, exif);
-        else persistentExifUrls.delete(file);
-        if (isVideoFile(file) && typeof entry.duration === 'number' &&
-            Number.isFinite(entry.duration) && entry.duration > 0) {
-            persistentVideoDurations.set(file, entry.duration);
-        } else persistentVideoDurations.delete(file);
+            thumbnail: entry.thumbnailPath ? manifestAssetUrl(entry.thumbnailPath) : null,
+            exif: entry.exifPath ? manifestSidecarUrl(entry.exifPath) : null,
+            duration: isVideoFile(file) && Number.isFinite(entry.duration) && entry.duration > 0 ? entry.duration : null
+        };
+        manifestMetadata?.set(file, metadata);
+        applyManifestAssets(file, metadata);
         return file;
     });
     const listedFiles = new Set(filePaths);
@@ -711,27 +725,33 @@ async function loadPersistentChunk(topFolder, signal) {
     return promise;
 }
 
-async function persistentDirectoryListing(folder, signal) {
+async function persistentDirectoryListing(folder, { signal, includeFolderDates, manifestMetadata }) {
     const normalized = safeManifestPath(folder, { allowEmpty: true });
     if (normalized === null) return null;
     const index = await ensurePersistentManifest(signal);
     if (!index) return null;
     if (!normalized) {
-        const listing = listingFromManifest(index.root, '');
+        const listing = listingFromManifest(index.root, '', manifestMetadata);
         if (!listing && isManifestOnlySource()) {
             throw persistentManifestError('The published media index root record is invalid.');
         }
         if (!listing) console.warn('FolderFrame: persistent media index root is invalid; scanning the source directly.');
+        if (listing && includeFolderDates) {
+            listing.folderDates = new Map(listing.folderNames.map(name => [name, index.chunks[name]?.mtimeNs]));
+        }
         return listing;
     }
     const topFolder = normalized.split('/')[0];
     const chunk = await loadPersistentChunk(topFolder, signal);
     if (!chunk) return null;
-    const listing = listingFromManifest(chunk.directories[normalized], normalized);
+    const listing = listingFromManifest(chunk.directories[normalized], normalized, manifestMetadata);
     if (!listing && isManifestOnlySource()) {
         throw persistentManifestError(`The published media index has no valid record for “${normalized}”.`);
     }
     if (!listing) console.warn(`FolderFrame: persistent media index has no valid record for “${normalized}”; scanning that directory directly.`);
+    if (listing && includeFolderDates) {
+        listing.folderDates = new Map(listing.folderNames.map(name => [name, chunk.directories[`${normalized}/${name}`]?.mtimeNs]));
+    }
     return listing;
 }
 
@@ -804,16 +824,20 @@ function loadDateCache() {
     try {
         const entries = JSON.parse(localStorage.getItem(key) || '[]');
         if (!Array.isArray(entries)) return;
+        const manifestSource = usesPublishedManifest();
         for (const entry of entries) {
             if (!Array.isArray(entry) || entry.length !== 2 || typeof entry[0] !== 'string') continue;
             const [file, value] = entry;
             // Cached metadata must never introduce URLs outside the selected source.
             if (!file.startsWith(activeSource.url) || !value || typeof value !== 'object') continue;
+            // Older manifest sources could store indexed dates alongside HTTP lookups.
+            if (value.fromManifest === true || (manifestSource && value.fromManifest !== false)) continue;
             modifiedDateCache.set(file, {
                 date: value.date,
                 captureDate: Number.isFinite(value.captureDate) ? value.captureDate : null,
                 size: value.size ?? null,
-                checked: value.checked
+                checked: value.checked,
+                fromManifest: value.fromManifest
             });
         }
         trimDateCache();
@@ -904,11 +928,15 @@ const gridDensitySlot = $('grid-density-slot');
 const gridDensityMenuSlot = $('grid-density-menu-slot');
 const gridViewModeSlot = $('grid-view-mode-slot');
 const gridViewModeMenuSlot = $('grid-view-mode-menu-slot');
+const gridFolderSortSlot = $('grid-folder-sort-slot');
+const gridFolderSortMenuSlot = $('grid-folder-sort-menu-slot');
 const gridSortSlot = $('grid-sort-slot');
 const gridSortMenuSlot = $('grid-sort-menu-slot');
 const gridRefreshSlot = $('grid-refresh-slot');
 const gridRefreshMenuSlot = $('grid-refresh-menu-slot');
 const btnViewMode = $('btn-view-mode');
+const btnFolderSort = $('btn-folder-sort');
+const btnFileSort = $('btn-sort');
 const btnTvMode = $('btn-tv-mode');
 const scanStatus = $('scan-status');
 const workerStatusButton = $('worker-status-button');
@@ -974,7 +1002,7 @@ function savePreferences() {
         localStorage.setItem(preferenceKey, JSON.stringify({
             album: currentFolder, interval: slideshowInterval, imageMode,
             shuffle: shuffleEnabled, autoRefresh: autoRefreshEnabled,
-            view: galleryViewMode, sort: sortMode, gridDensity
+            view: galleryViewMode, sort: sortMode, folderSort: folderSortMode, gridDensity
         }));
     } catch (error) {
         // Storage can be unavailable in privacy modes and embedded contexts.
@@ -1017,6 +1045,7 @@ async function loadConfiguration() {
     currentFolder = startupSettings.album;
     galleryViewMode = startupSettings.view;
     sortMode = startupSettings.sort;
+    folderSortMode = startupSettings.folderSort;
     sortDateSource = startupSettings.sortDateSource;
     slideshowInterval = startupSettings.interval;
     imageMode = startupSettings.imageMode;
@@ -1046,14 +1075,42 @@ async function loadConfiguration() {
     }
 }
 
+function updateSortButton(button, labelId, scope, mode, dateSource, missingCount = null) {
+    $(labelId).textContent = SORT_LABELS[mode];
+    const order = isDateSort(mode) ? `${mode} first by ${dateSource}`
+        : mode === 'filename' ? 'name ascending' : 'name descending';
+    const missing = missingCount === null || !isDateSort(mode) ? '' : missingCount === 1
+        ? ' 1 file without a usable date sorts last.' : ` ${missingCount} files without usable dates sort last.`;
+    button.title = `${scope} sort: ${order}.${missing} Activate to change order.`;
+    button.setAttribute('aria-label', button.title);
+}
+
+function fileSortDateSource() {
+    return sortDateSource === 'capture'
+        ? 'image capture date with file modification date fallback' : 'file modification date';
+}
+
+function updateFileSortButton() {
+    updateSortButton(btnFileSort, 'sort-label', 'File', sortMode, fileSortDateSource(), fileDateMissingCount);
+}
+
+function updateGallerySortButtons() {
+    updateFileSortButton();
+    updateSortButton(btnFolderSort, 'folder-sort-label', 'Folder', folderSortMode, 'folder modified date');
+}
+
+function updateFolderSortVisibility() {
+    const hidden = galleryViewMode === 'all' || !thumbnailGrid.querySelector('.album-card:not([hidden])');
+    if (btnFolderSort.hidden === hidden) return false;
+    const focused = document.activeElement === btnFolderSort;
+    btnFolderSort.hidden = gridFolderSortSlot.hidden = hidden;
+    if (hidden && focused) btnGridOptions.focus({ preventScroll: true });
+    return true;
+}
+
 function updateControlStates() {
-    const sortLabels = { newest: 'Newest', oldest: 'Oldest', filename: 'Filename' };
-    $('sort-label').textContent = sortLabels[sortMode];
-    const dateSourceDescription = sortDateSource === 'capture'
-        ? 'image capture date with file modification date fallback'
-        : 'file modification date';
-    $('btn-sort').title = `Sorting: ${sortLabels[sortMode]}${sortMode === 'filename' ? '' : ` by ${dateSourceDescription}`}. Click to cycle Newest, Oldest, Filename.`;
-    $('btn-sort').setAttribute('aria-label', `Sort: ${sortLabels[sortMode]}. Change sorting`);
+    updateGallerySortButtons();
+    updateFolderSortVisibility();
     const densityLabels = { compact: 'Compact', comfortable: 'Comfortable', spacious: 'Spacious' };
     const densityButton = $('btn-grid-density');
     if (densityButton) {
@@ -1126,28 +1183,36 @@ function updateMediaActions(filepath, filename, forceVideo = false) {
 
 function updateGalleryHeaderLayout() {
     if (!gridHeader || !gridHeaderMain || !gridActions) return;
+    updateFolderSortVisibility();
     const available = gridHeader.clientWidth;
     if (!available) return; // The viewer hides the gallery, so there is nothing to measure yet.
     // Refresh stays in the options menu with a text label.
     const controls = [
+        { button: btnFolderSort, home: gridFolderSortSlot, menu: gridFolderSortMenuSlot },
         { button: $('btn-grid-density'), home: gridDensitySlot, menu: gridDensityMenuSlot },
-        { button: $('btn-sort'), home: gridSortSlot, menu: gridSortMenuSlot },
+        { button: btnFileSort, home: gridSortSlot, menu: gridSortMenuSlot },
         { button: $('btn-view-mode'), home: gridViewModeSlot, menu: gridViewModeMenuSlot }
     ].filter(control => control.button && control.home && control.menu);
 
     // Start with the full desktop toolbar. If the navigation and actions cannot
     // share one line, move controls into Options one at a time, least essential first.
+    const focused = document.activeElement;
     controls.forEach(({ button, home }) => {
         if (button.parentElement !== home) home.appendChild(button);
         button.setAttribute('role', 'button');
     });
     const doesNotFit = () => (gridHeaderMain.scrollWidth || 0) + (gridActions.scrollWidth || 0) + 18 > available;
     controls.forEach(({ button, menu }) => {
-        if (!doesNotFit()) return;
+        if (button.hidden || !doesNotFit()) return;
         menu.appendChild(button);
         button.setAttribute('role', 'menuitem');
     });
     gridHeader.classList.toggle('actions-collapsed', controls.some(({ button, menu }) => button.parentElement === menu));
+    const moved = controls.find(({ button }) => button === focused && !button.hidden);
+    if (moved && document.activeElement !== focused) {
+        const target = gridOptionsMenu.hidden && focused.parentElement === moved.menu ? btnGridOptions : focused;
+        target.focus({ preventScroll: true });
+    }
 }
 
 function sizeOptionsMenu(menu) {
@@ -1643,7 +1708,7 @@ async function scanDirectory(folder = currentFolder, options = {}) {
     const normalized = folder.split('/').filter(Boolean).join('/');
     let directoryMtime = null;
     if (usesPublishedManifest()) {
-        const indexed = await persistentDirectoryListing(normalized, options.signal);
+        const indexed = await persistentDirectoryListing(normalized, options);
         if (indexed) {
             options.onDiscovery?.('manifest');
             return indexed;
@@ -1757,7 +1822,8 @@ async function scanDirectoryRecursive(folder = currentFolder, visited = new Set(
             let dir;
             try {
                 dir = item.listing || await scanDirectory(normalized, {
-                    signal, bypassCache: options.bypassCache, onDiscovery: options.onDiscovery
+                    signal, bypassCache: options.bypassCache, onDiscovery: options.onDiscovery,
+                    manifestMetadata: options.manifestMetadata
                 });
             } catch (error) {
                 if (signal?.aborted || error?.name === 'AbortError') throw error;
@@ -1801,15 +1867,100 @@ async function scanDirectoryRecursive(folder = currentFolder, visited = new Set(
     return { files, failedFolders };
 }
 
+const naturalFilenameCollator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
+
 function compareFilenames(a, b) {
     const name = url => decodeURIComponent(url.split('/').pop());
-    return name(a).localeCompare(name(b), undefined, { numeric: true, sensitivity: 'base' }) ||
-        a.localeCompare(b);
+    return naturalFilenameCollator.compare(name(a), name(b)) || a.localeCompare(b);
 }
 
-async function sortMediaFiles(files, mode, refreshDates = false, signal) {
+function compareFolderNames(a, b) {
+    return a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' }) || a.localeCompare(b);
+}
+
+function isDateSort(mode) {
+    return mode === 'oldest' || mode === 'newest';
+}
+
+function nameSortComparator(mode, compare) {
+    const direction = mode === 'filename-desc' ? -1 : 1;
+    return (a, b) => direction * compare(a, b);
+}
+
+function firstFilesByName(files, mode) {
+    const compare = nameSortComparator(mode, compareFilenames);
+    const descending = mode === 'filename-desc';
+    const batch = descending ? files.slice(-GRID_BATCH_SIZE) : files.slice(0, GRID_BATCH_SIZE);
+    if (batch.length === files.length) return batch.sort(compare);
+
+    // Keep only the best batch in a heap, with the worst candidate at the root.
+    const siftDown = start => {
+        const candidate = batch[start];
+        let parent = start;
+        while (parent * 2 + 1 < batch.length) {
+            let child = parent * 2 + 1;
+            if (child + 1 < batch.length && compare(batch[child], batch[child + 1]) < 0) child++;
+            if (compare(candidate, batch[child]) >= 0) break;
+            batch[parent] = batch[child];
+            parent = child;
+        }
+        batch[parent] = candidate;
+    };
+    for (let i = Math.floor(batch.length / 2) - 1; i >= 0; i--) siftDown(i);
+    for (let i = batch.length; i < files.length; i++) {
+        const file = files[descending ? files.length - 1 - i : i];
+        if (compare(file, batch[0]) >= 0) continue;
+        batch[0] = file;
+        siftDown(0);
+    }
+    return batch.sort(compare);
+}
+
+function compareSortDates(left, right, mode) {
+    if (!Number.isFinite(left)) return Number.isFinite(right) ? 1 : 0;
+    if (!Number.isFinite(right)) return -1;
+    return mode === 'newest' ? right - left : left - right;
+}
+
+async function readFolderDates(folder, names, signal) {
+    if (signal.aborted) throw resilience.abortError();
+    const controller = new AbortController();
+    const cancel = () => controller.abort();
+    signal.addEventListener('abort', cancel, { once: true });
+    const timeout = setTimeout(cancel, 8000);
+    const dates = new Map();
+    let cursor = 0;
+    const worker = async () => {
+        while (cursor < names.length && !controller.signal.aborted) {
+            const name = names[cursor++];
+            const path = folder ? `${folder}/${name}` : name;
+            try {
+                dates.set(name, await directoryModifiedTime(currentDirectoryUrl(path), controller.signal));
+            } catch (error) {
+                if (!controller.signal.aborted) throw error;
+            }
+        }
+    };
+    try {
+        await Promise.all(Array.from({ length: Math.min(4, names.length) }, worker));
+    } finally {
+        clearTimeout(timeout);
+        signal.removeEventListener('abort', cancel);
+    }
+    if (signal.aborted) throw resilience.abortError();
+    return dates;
+}
+
+async function sortFolderNames(listing, folder, mode, signal) {
+    const names = listing.folderNames;
+    if (!isDateSort(mode) || names.length < 2) return [...names].sort(nameSortComparator(mode, compareFolderNames));
+    const dates = listing.folderDates ?? await readFolderDates(folder, names, signal);
+    return [...names].sort((a, b) => compareSortDates(dates.get(a), dates.get(b), mode) || compareFolderNames(a, b));
+}
+
+async function sortMediaFiles(files, mode, refreshDates = false, signal, manifestMetadata = loadedGallery?.metadata) {
     if (signal?.aborted) throw resilience.abortError();
-    if (mode === 'filename') return [...files].sort(compareFilenames);
+    if (!isDateSort(mode)) return { files: [...files].sort(nameSortComparator(mode, compareFilenames)), missingCount: null };
     loadDateCache();
     trimDateCache();
     const controller = new AbortController();
@@ -1826,9 +1977,15 @@ async function sortMediaFiles(files, mode, refreshDates = false, signal) {
         const worker = async () => {
             while (cursor < files.length) {
                 const file = files[cursor++];
+                const indexed = manifestMetadata?.get(file);
+                const indexedDate = effectiveDate(file, indexed);
+                if (Number.isFinite(indexedDate)) {
+                    dates.set(file, indexedDate);
+                    continue;
+                }
                 const cached = modifiedDateCache.get(file);
                 if (!refreshDates && cached && now - cached.checked < DATE_CACHE_TTL) {
-                    dates.set(file, effectiveDate(file, cached));
+                    dates.set(file, indexed ? cached.date : effectiveDate(file, cached));
                     continue;
                 }
                 if (controller.signal.aborted) { dates.set(file, null); continue; }
@@ -1841,11 +1998,13 @@ async function sortMediaFiles(files, mode, refreshDates = false, signal) {
                 } catch (error) {
                     // No metadata (including unsupported HEAD/CORS): keep the file, sorted last.
                 }
+                const metadata = indexed ?? cached;
                 const updated = {
                     date,
-                    captureDate: Number.isFinite(cached?.captureDate) ? cached.captureDate : null,
-                    size: cached?.size ?? null,
-                    checked: now
+                    captureDate: Number.isFinite(metadata?.captureDate) ? metadata.captureDate : null,
+                    size: metadata?.size ?? null,
+                    checked: now,
+                    fromManifest: false
                 };
                 dates.set(file, effectiveDate(file, updated));
                 if (!controller.signal.aborted) modifiedDateCache.set(file, updated);
@@ -1854,26 +2013,60 @@ async function sortMediaFiles(files, mode, refreshDates = false, signal) {
         await Promise.all(Array.from({ length: Math.min(4, files.length) }, worker));
     } finally { clearTimeout(timeout); signal?.removeEventListener('abort', cancel); saveDateCache(); }
     if (signal?.aborted) throw resilience.abortError();
-    const missing = files.filter(file => dates.get(file) == null).length;
-    const sourceDescription = sortDateSource === 'capture'
-        ? 'image capture date with file modification date fallback'
-        : 'file modification date';
-    $('btn-sort').title = `Sorting: ${mode === 'newest' ? 'Newest' : 'Oldest'} by ${sourceDescription}. ${missing} files without usable dates sort last by filename. Click to change sorting.`;
-    return [...files].sort((a, b) => {
-        const left = dates.get(a), right = dates.get(b);
-        if (left == null && right != null) return 1;
-        if (left != null && right == null) return -1;
-        const difference = left != null && right != null ? (left - right) * (mode === 'newest' ? -1 : 1) : 0;
-        return difference || compareFilenames(a, b);
-    });
+    const missingCount = files.reduce((count, file) => count + Number(!Number.isFinite(dates.get(file))), 0);
+    const sorted = [...files].sort((a, b) => compareSortDates(dates.get(a), dates.get(b), mode) || compareFilenames(a, b));
+    return { files: sorted, missingCount };
 }
 
-async function cycleSort() {
-    if (isScanning) return;
-    const modes = ['newest', 'oldest', 'filename'];
-    sortMode = modes[(modes.indexOf(sortMode) + 1) % modes.length];
-    updateControlStates();
-    await loadGallery();
+async function cycleSort(button) {
+    const session = scanSession;
+    const current = () => scanSession === session && !session.signal.aborted;
+    if (!session || !current() || isScanning || button.disabled) return;
+    const folders = button === btnFolderSort;
+    const modes = settingsApi.SORT_MODES;
+    const selected = folders ? folderSortMode : sortMode;
+    const next = modes[(modes.indexOf(selected) + 1) % modes.length];
+    const items = folders ? subfolders : mediaFiles;
+    const focused = document.activeElement === button;
+    const selections = pendingGallerySorts;
+    const selection = folders ? 'folders' : 'files';
+    selections[selection] = next;
+    button.disabled = true;
+    try {
+        const sorted = folders
+            ? await sortFolderNames({ folderNames: items, folderDates: galleryFolderDates }, currentFolder, next, session.signal)
+            : await sortMediaFiles(items, next, false, session.signal);
+        if (!current() || items !== (folders ? subfolders : mediaFiles)) return;
+        if (folders) {
+            folderSortMode = next;
+            subfolders = sorted;
+            gridSession?.reorderAlbums?.();
+        } else {
+            sortMode = next;
+            fileDateMissingCount = sorted.missingCount;
+            replaceMediaFiles(sorted.files);
+            if (loadedGallery) loadedGallery.files = mediaFiles;
+            if (isGridViewActive) gridSession?.reorderMedia?.();
+            else mediaIndex.textContent = `${currentIndex + 1} / ${mediaFiles.length}`;
+        }
+        updateControlStates();
+        updateGalleryHeaderLayout();
+        sizeOptionsMenu(gridOptionsMenu);
+        savePreferences();
+    } catch (error) {
+        if (current() && error.name !== 'AbortError') console.warn('FolderFrame: sort failed.', error);
+    } finally {
+        delete selections[selection];
+        // A newer scan owns the controls once it has replaced this session.
+        if (current()) {
+            button.disabled = false;
+            if (focused && !button.hidden && isGridViewActive && document.activeElement === document.body) {
+                const menuSlot = folders ? gridFolderSortMenuSlot : gridSortMenuSlot;
+                const target = gridOptionsMenu.hidden && button.parentElement === menuSlot ? btnGridOptions : button;
+                target.focus({ preventScroll: true });
+            }
+        }
+    }
 }
 
 function cycleGridDensity() {
@@ -1904,6 +2097,15 @@ function isMissingFolderError(error) {
     return error?.name === 'HTTPError' && (error.status === 404 || error.status === 410);
 }
 
+function replaceMediaFiles(files) {
+    const viewed = mediaFiles[currentIndex];
+    mediaFiles = files;
+    const retainedIndex = files.indexOf(viewed);
+    currentIndex = retainedIndex >= 0 ? retainedIndex : Math.min(currentIndex, Math.max(0, files.length - 1));
+    reconcileShuffleHistory();
+    return retainedIndex >= 0;
+}
+
 function handleMissingFolder(folder) {
     const parent = parentFolder(folder);
     scanSession?.abort();
@@ -1912,6 +2114,10 @@ function handleMissingFolder(folder) {
     video.pause();
     clearMediaSource(video); clearMediaSource(img);
     mediaFiles = []; subfolders = []; currentIndex = 0;
+    galleryFolderDates = null;
+    loadedGallery = null;
+    fileDateMissingCount = null;
+    updateFileSortButton();
     failedNavigation = null; warningReturnFolder = null;
     currentFolder = parent;
     missingFolderRecovery = { folder, parent };
@@ -1930,11 +2136,19 @@ function handleMissingFolder(folder) {
 
 async function loadGallery({ preserveView = true, forceCacheClear = false, silent = false, automatic = false } = {}) {
     if (isScanning && silent) return;
+    // A refresh adopts the in-flight choices. Their previous owners may settle after cancellation.
+    const selections = preserveView ? { ...pendingGallerySorts } : {};
+    pendingGallerySorts = selections;
+    const fileOrder = selections.files ?? sortMode;
+    const folderOrder = selections.folders ?? folderSortMode;
     scanSession?.abort();
     const session = new AbortController();
     scanSession = session;
     const folder = currentFolder, mode = galleryViewMode;
+    const previous = preserveView && loadedGallery?.source === activeSource &&
+        loadedGallery.folder === folder && loadedGallery.mode === mode ? loadedGallery : null;
     const current = () => scanSession === session && !session.signal.aborted;
+    const manifestMetadata = usesPublishedManifest() ? new Map() : null;
     let usedManifest = false, usedDirectory = false;
     const noteDiscovery = discovery => {
         if (discovery === 'manifest') usedManifest = true;
@@ -1944,7 +2158,7 @@ async function loadGallery({ preserveView = true, forceCacheClear = false, silen
     manifestFailureNotice = false;
     scannedFolders = 0; scannedFiles = 0;
     thumbnailGrid.setAttribute('aria-busy', 'true');
-    btnRefreshGrid.disabled = true; $('btn-sort').disabled = true;
+    btnRefreshGrid.disabled = btnFileSort.disabled = btnFolderSort.disabled = true;
     $('scan-loading').hidden = false;
     const retryPublishedManifest = usesPublishedManifest() && (!automatic || runtimeDiscoveryMode !== 'directory');
     setRuntimeDiscoveryMode(retryPublishedManifest ? 'pending' : 'directory');
@@ -1952,12 +2166,16 @@ async function loadGallery({ preserveView = true, forceCacheClear = false, silen
     setScanStatus(retryPublishedManifest ? 'Loading library…' : 'Scanning folders…');
     try {
         const listing = await scanDirectory(folder, {
-            signal: session.signal, bypassCache: forceCacheClear, onDiscovery: noteDiscovery
+            signal: session.signal, bypassCache: forceCacheClear, onDiscovery: noteDiscovery,
+            includeFolderDates: mode === 'folders', manifestMetadata
         });
         // Publish a bounded first batch as soon as the current directory is known.
         // Recursive discovery and final sorting continue below; viewer refreshes stay atomic.
         const progressive = mode === 'all' && isGridViewActive && !silent;
-        const discovered = new Set(listing.filePaths);
+        if (progressive) {
+            fileDateMissingCount = null;
+            updateFileSortButton();
+        }
         let unpublished = 0, lastPublish = 0;
         const publishDiscovered = async force => {
             // A higher batch threshold plus a minimum time gap between rebuilds
@@ -1969,7 +2187,7 @@ async function loadGallery({ preserveView = true, forceCacheClear = false, silen
             lastPublish = now;
             const previousMediaFiles = mediaFiles;
             const preview = Array.from(discovered);
-            mediaFiles = sortMode === 'filename' ? preview.sort(compareFilenames) : preview;
+            mediaFiles = isDateSort(fileOrder) ? preview : preview.sort(nameSortComparator(fileOrder, compareFilenames));
             subfolders = listing.folderNames;
             unpublished = 0;
             showWarning(false);
@@ -1978,12 +2196,14 @@ async function loadGallery({ preserveView = true, forceCacheClear = false, silen
         };
         if (progressive && listing.filePaths.length) {
             // The virtual grid remains bounded even if the directory itself is enormous.
-            mediaFiles = listing.filePaths.slice(0, 100);
+            mediaFiles = isDateSort(fileOrder) ? listing.filePaths.slice(0, GRID_BATCH_SIZE)
+                : firstFilesByName(listing.filePaths, fileOrder);
             subfolders = listing.folderNames;
             showWarning(false);
             renderBreadcrumb();
             renderGridView();
         }
+        const discovered = new Set(listing.filePaths);
         // Rough determinate progress: the initial listing already tells us how
         // many top-level sibling folders exist under this album, so completion
         // of each one's subtree (success or handled failure) can drive a real
@@ -1999,6 +2219,7 @@ async function loadGallery({ preserveView = true, forceCacheClear = false, silen
             }, {
                 bypassCache: forceCacheClear,
                 onDiscovery: noteDiscovery,
+                manifestMetadata,
                 onTopComplete: () => {
                     if (!current() || !totalTopFolders) return;
                     completedTopFolders++;
@@ -2009,21 +2230,37 @@ async function loadGallery({ preserveView = true, forceCacheClear = false, silen
         if (!current()) return;
         setScanProgressBar(null);
         await publishDiscovered(true);
-        // A failed descendant is unknown, not deleted. Preserve only its previous files.
-        for (const file of mediaFiles) {
-            if (result.failedFolders.some(path => file.startsWith(currentDirectoryUrl(path))) && !result.files.includes(file)) result.files.push(file);
+        // Recover from the last completed listing, since previews contain only newly discovered files.
+        if (previous && result.failedFolders.length) {
+            const unavailable = result.failedFolders.map(path => currentDirectoryUrl(path));
+            const discoveredFiles = new Set(result.files);
+            for (const file of previous.files) {
+                if (discoveredFiles.has(file) || !unavailable.some(prefix => file.startsWith(prefix))) continue;
+                result.files.push(file);
+                const metadata = previous.metadata?.get(file);
+                if (metadata && manifestMetadata) {
+                    manifestMetadata.set(file, metadata);
+                    applyManifestAssets(file, metadata);
+                }
+            }
         }
-        const sorted = await sortMediaFiles(result.files, sortMode, forceCacheClear, session.signal);
+        const [sorted, sortedFolders] = await Promise.all([
+            sortMediaFiles(result.files, fileOrder, forceCacheClear, session.signal, manifestMetadata),
+            mode === 'folders' ? sortFolderNames(listing, folder, folderOrder, session.signal) : listing.folderNames
+        ]);
         if (!current()) return;
-        // Capture live viewer identity after awaits: the user may have advanced meanwhile.
-        const viewed = mediaFiles[currentIndex];
         const wasGrid = isGridViewActive;
-        const changed = JSON.stringify(sorted) !== JSON.stringify(mediaFiles) ||
-            JSON.stringify(listing.folderNames) !== JSON.stringify(subfolders);
-        mediaFiles = sorted; subfolders = listing.folderNames;
-        const retained = viewed && mediaFiles.includes(viewed);
-        currentIndex = retained ? mediaFiles.indexOf(viewed) : Math.min(currentIndex, Math.max(0, mediaFiles.length - 1));
-        reconcileShuffleHistory();
+        const changed = JSON.stringify(sorted.files) !== JSON.stringify(mediaFiles) ||
+            JSON.stringify(sortedFolders) !== JSON.stringify(subfolders);
+        const retained = replaceMediaFiles(sorted.files);
+        subfolders = sortedFolders;
+        galleryFolderDates = listing.folderDates ?? null;
+        loadedGallery = { source: activeSource, folder, mode, files: mediaFiles, metadata: manifestMetadata };
+        sortMode = fileOrder;
+        folderSortMode = folderOrder;
+        fileDateMissingCount = sorted.missingCount;
+        pendingGallerySorts = {};
+        updateGallerySortButtons();
         if (forceCacheClear) clearImageBlobCache();
         showScanFailures(result.failedFolders);
         failedNavigation = null;
@@ -2085,7 +2322,7 @@ async function loadGallery({ preserveView = true, forceCacheClear = false, silen
                 : usesPublishedManifest() ? 'pending' : 'directory');
             isScanning = false;
             thumbnailGrid.setAttribute('aria-busy', 'false');
-            btnRefreshGrid.disabled = false; $('btn-sort').disabled = false;
+            btnRefreshGrid.disabled = btnFileSort.disabled = btnFolderSort.disabled = false;
             $('scan-loading').hidden = true;
             setScanProgressBar(null);
         }
@@ -2713,6 +2950,7 @@ function renderGridView() {
         : `${albums ? `${albums} Album${albums === 1 ? '' : 's'} • ` : ''}${total} File${total === 1 ? '' : 's'}`;
 
     // Album cards first when browsing by folder.
+    const albumCards = new Map();
     const observeAlbum = galleryViewMode === 'folders' ? startAlbumPreviews() : null;
     if (galleryViewMode === 'folders') subfolders.forEach(folder => {
         const item = document.createElement('button');
@@ -2728,6 +2966,7 @@ function renderGridView() {
             <div class="album-name">${escapeHtml(folder)}</div>
             <div class="album-subtitle">Open album</div>`;
         item.addEventListener('click', () => navigateToFolder(albumFolder));
+        albumCards.set(folder, item);
         thumbnailGrid.appendChild(item);
         observeAlbum(item);
     });
@@ -2921,9 +3160,17 @@ function renderGridView() {
                 try {
                     const response = await fetch(file, { method: 'HEAD', cache: 'no-store', signal: controller.signal });
                     if (response.status === 404 || response.status === 410) {
-                        persistentThumbnailUrls.delete(file);
-                        persistentExifUrls.delete(file);
+                        applyManifestAssets(file, {});
                         modifiedDateCache.delete(file);
+                        loadedGallery?.metadata?.delete(file);
+                        if (loadedGallery?.files.includes(file)) {
+                            loadedGallery.files = loadedGallery.files.filter(candidate => candidate !== file);
+                        }
+                        const index = mediaFiles.indexOf(file);
+                        if (fileDateMissingCount && index >= mediaFiles.length - fileDateMissingCount) {
+                            fileDateMissingCount--;
+                            updateFileSortButton();
+                        }
                         mediaFiles = mediaFiles.filter(candidate => candidate !== file);
                         setScanStatus(`Removed unavailable file: ${filename}`, true);
                         renderGridView();
@@ -3022,7 +3269,7 @@ function renderGridView() {
         const { columns, rowHeight } = gridMetrics();
         return Math.ceil(count / columns) * rowHeight;
     };
-    const renderMediaWindow = (start, end) => {
+    const renderMediaWindow = (start, end, { replace = false } = {}) => {
         const preservedScrollTop = gridViewContainer.scrollTop;
         if (virtualized) {
             topSpacer.hidden = !start;
@@ -3032,7 +3279,7 @@ function renderGridView() {
                 ? estimateSpacerHeight(mediaFiles.length - end) + 'px'
                 : '0px';
         }
-        const overlaps = renderedTiles.size && start < renderedEnd && end > renderedStart;
+        const overlaps = !replace && renderedTiles.size && start < renderedEnd && end > renderedStart;
         if (!overlaps) {
             for (const [index, item] of [...renderedTiles]) releaseTile(index, item);
             virtualWindow.replaceChildren(createRange(start, end));
@@ -3095,6 +3342,15 @@ function renderGridView() {
     };
     renderMediaWindow(gridVirtualizer.start, gridVirtualizer.end);
 
+    session.reorderAlbums = () => {
+        const fragment = document.createDocumentFragment();
+        for (const folder of subfolders) fragment.appendChild(albumCards.get(folder));
+        thumbnailGrid.insertBefore(fragment, topSpacer || virtualWindow);
+    };
+    session.reorderMedia = () => {
+        renderMediaWindow(gridVirtualizer.start, gridVirtualizer.end, { replace: true });
+    };
+
     // Called by updateGridView() — defined outside this closure — when a
     // progressive-scan publish only ever adds files to the tail of
     // mediaFiles (see updateGridView for the correctness check that
@@ -3147,6 +3403,7 @@ function renderGridView() {
 
     gridViewContainer.style.display = 'flex';
     updateGalleryHeaderLayout();
+    sizeOptionsMenu(gridOptionsMenu);
     if (returnPosition) {
         gridViewContainer.scrollTop = returnPosition.scrollTop;
         if (returnTile) {
@@ -3654,7 +3911,8 @@ function setupEventListeners() {
             if (!isGridViewActive) resetIdleTimer();
         }
     });
-    $('btn-sort').addEventListener('click', cycleSort);
+    btnFileSort.addEventListener('click', () => cycleSort(btnFileSort));
+    btnFolderSort.addEventListener('click', () => cycleSort(btnFolderSort));
     $('btn-grid-density')?.addEventListener('click', cycleGridDensity);
     $('btn-retry-scan').addEventListener('click', () => {
         if (failedNavigation !== null) { const target = failedNavigation; failedNavigation = null; return navigateToFolder(target); }

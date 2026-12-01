@@ -78,7 +78,7 @@ for sidecar setup.
 
 ![FolderFrame gallery with album cover previews, Filename sorting, and compact neutral controls](docs/images/folderframe-gallery.png)
 
-Browse albums with cover previews and cycle between Newest, Oldest, and Filename sorting.
+Browse albums with cover previews and sort folders and files independently.
 Folders without direct images can borrow the first usable cover found in a bounded
 descendant search, which suits year/month layouts without scanning the whole tree.
 
@@ -103,7 +103,7 @@ media directories dynamically from web-server directory listings or consume a
 generated static manifest, so there is no database, PHP, or build step.
 
 - **Folder-based albums:** thumbnail grid, image cover previews with folder badges, nested albums, breadcrumbs, and recursive All Pics view.
-- **Flexible sorting:** Natural Filename order by default, plus Newest and Oldest, with separate index/embed defaults. Date sorting uses server modification dates, not photo capture dates.
+- **Flexible sorting** — Independent folder and file order by name or date, with natural name order by default and separate index/embed defaults.
 - **Photos and videos:** JPEG, PNG, WebP, GIF, AVIF, BMP, and HEIC/HEIF images, plus MP4, MOV, WebM, M4V, AVI, WMV/ASF, MPG/MPEG, MKV, and 3GP/3G2 video.
 - **Slideshow and TV mode:** selectable intervals, Shuffle, fullscreen, automatic rescans, and automatic skipping of failed media.
 - **Responsive viewer:** compact mobile controls, pinch zoom, pan, display-only 90° rotation, and Fit/Original sizing.
@@ -180,6 +180,7 @@ and starts the embed as a controls-free slideshow including subfolders:
     "album": "",
     "view": "folders",
     "sort": "filename",
+    "folderSort": "filename",
     "sortDateSource": "mtime",
     "interval": 5,
     "imageMode": "fit",
@@ -247,7 +248,8 @@ Put settings in `defaults` for both profiles or in `index`/`embed` to override t
 | `source` | First configured source | A source ID from `sources` |
 | `album` | `""` | Path within the source, e.g. `"Friends/2026"` |
 | `view` | `"folders"` | `"folders"` or `"all"` (recursive) |
-| `sort` | `"filename"` | `"newest"`, `"oldest"`, or `"filename"` |
+| `sort` | `"filename"` | File order: `"filename"`, `"filename-desc"`, `"oldest"`, or `"newest"` |
+| `folderSort` | `"filename"` | Folder order: `"filename"`, `"filename-desc"`, `"oldest"`, or `"newest"` |
 | `sortDateSource` | `"mtime"` | `"mtime"`, or `"capture"` to prefer image capture dates with mtime fallback |
 | `interval` | `5` | Seconds: 3, 5, 10, 15, 30, 60, 300, 900, 3600 |
 | `imageMode` | `"fit"` | `"fit"` or `"original"` |
@@ -574,30 +576,35 @@ viewer, Shuffle means shuffle is enabled and Shuffle Off means it is disabled.
 
 ### Sorting
 
-The sorting button beside By Folder shows the current sorting. Click it to cycle
-Newest, Oldest, Filename. Filename is the default. Newest/Oldest use file
-modification time by default. Set `"sortDateSource": "capture"` to prefer an
-image's EXIF capture date, falling back to file modification time for videos,
-images without a capture date, and sources without a generated persistent
-manifest. Files missing both usable dates sort last by filename; equal dates use
-natural filename order. Folders remain first and alphabetical. Non-shuffled
-slideshows follow the selected order.
+Folder Sort and File Sort each cycle through `#–Z`, `Z–#`, `Date ↑` (oldest first),
+and `Date ↓` (newest first). The controls move into Gallery Options when space
+is tight. Folder Sort appears when the gallery shows album cards. Album cards
+stay ahead of files. Non-shuffled slideshows follow File Sort.
 
-Set "sort": "newest", "oldest", or "filename" in folderframe.config.json under
-defaults, index, or embed. Shared defaults apply to both; profile settings
-override them. Saved preferences win when enabled; ?sort=filename explicitly
-overrides them, and ?remember=0 lets you test config defaults.
+Folder dates use the folder's modification time. File dates use modification
+time by default. Set `"sortDateSource": "capture"` to prefer each image's EXIF
+capture date when available in a generated manifest. Both date sorts put items
+with missing dates last. Ties use natural name order.
+
+Set `folderSort` and `sort` independently in `folderframe.config.json` under
+`defaults`, `index`, or `embed`. Both accept `filename` (the default),
+`filename-desc`, `oldest`, and `newest`. Saved preferences win when enabled.
+Use `?folderSort=filename-desc&sort=oldest` for explicit overrides or
+`?remember=0` to test config defaults.
 Use `?sortDate=mtime` or `?sortDate=capture` to override the configured date
 source. This policy is not saved as a user preference; configuration and the URL
 remain authoritative.
-Date lookups use bounded HEAD requests and cache results for 24 hours in localStorage.
+File sorting uses the loaded manifest dates first. When those dates are
+unavailable, bounded HEAD lookups check `Last-Modified` and cache results for 24
+hours in localStorage. Loaded manifest dates remain available after the HTTP
+cache expires.
 The cache is capped at 2,000 entries per app/source, evicting oldest checked
 entries first. It survives reloads and browser restarts when storage is available;
 blocked/full storage falls back to a bounded in-memory cache. It is separate
 from remembered preferences, so remember=0 does not disable this metadata cache.
 Cached media URLs and dates remain on the device until replaced, evicted, or
 site storage is cleared; expired entries are discarded when date sorting runs.
-Refresh reloads dates; Filename skips date lookups entirely.
+Name sorts skip date lookups for their respective items.
 See CONFIGURATION.md for examples and server requirements.
 
 ### Optional scan manifest
@@ -1100,7 +1107,8 @@ Supported options:
     view=folders
         Show the normal folder/album view.
 
-    sort=newest or sort=oldest or sort=filename
+    sort=filename, sort=filename-desc, sort=oldest, or sort=newest
+    folderSort takes the same values for folders.
         Choose media order (Filename by default).
 
     autoplay=1 or autoplay=0

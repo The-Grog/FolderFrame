@@ -66,6 +66,19 @@ class IncrementalCacheTests(unittest.TestCase):
             self.scan()
         writes.assert_not_called()
 
+    def test_normal_scan_backfills_root_album_dates_without_rebuilding_chunks(self):
+        self.scan()
+        index = G.read_json(self.manifest)
+        for descriptor in index["chunks"].values():
+            descriptor.pop("mtimeNs")
+        G.atomic_json(self.manifest, index)
+        with mock.patch.object(G, "atomic_json", wraps=G.atomic_json) as writes:
+            self.scan()
+        self.assertEqual([call.args[0] for call in writes.call_args_list], [self.manifest])
+        index = G.read_json(self.manifest)
+        for name, descriptor in index["chunks"].items():
+            self.assertEqual(descriptor["mtimeNs"], (self.media / name).stat().st_mtime_ns)
+
     def test_manifest_upgrade_discovers_existing_videos_without_tools_or_mtime_changes(self):
         names = ("root.AVI", "one/clip.WMV", "one/clip.ASF", "one/clip.MPG",
                  "two/clip.MPEG", "two/clip.MKV", "two/clip.3GP", "two/clip.3G2")
