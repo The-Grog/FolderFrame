@@ -2160,7 +2160,8 @@ function replaceMediaFiles(files, viewed = mediaFiles[currentIndex]) {
 }
 
 function updateEmptyGalleryWarning(failedFolders = []) {
-    const empty = !failedFolders.length && !mediaFiles.length && (!subfolders.length || !controlsEnabled);
+    const hasAlbumCards = controlsEnabled && galleryViewMode === 'folders' && subfolders.length > 0;
+    const empty = !failedFolders.length && !mediaFiles.length && !hasAlbumCards;
     emptyFolderNotice = Boolean(empty && currentFolder);
     $('warning-title').textContent = emptyFolderNotice ? 'Album Is Empty' : 'No Media Detected';
     $('warning-message').textContent = emptyFolderNotice

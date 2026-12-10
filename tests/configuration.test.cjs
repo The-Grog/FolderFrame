@@ -3781,6 +3781,44 @@ test('deleting the only viewer item stops playback and shows the empty gallery',
         assert.equal(app.get('warning-overlay').style.display, 'flex');
         if (controls) assert.equal(app.get('grid-count').textContent, '0 Files');
     }
+
+    const config = normalizeConfigCopy({ manifestPath: 'library.json', discoveryMode: 'manifest' });
+    const path = 'Album/only.mp4';
+    const index = { version: 1, root: { path: '', folders: ['Album'], files: [] },
+        chunks: { Album: { file: 'chunks/album.json' } } };
+    const chunk = { version: 1, root: 'Album', directories: {
+        Album: { path: 'Album', folders: [], files: [{ path }] }
+    } };
+    const fetchHandler = async (url, { method }) => {
+        if (method === 'HEAD' && url.endsWith(`/${path}`)) return { ok: false, status: 410 };
+        return { ok: true, json: async () => url.endsWith('/library.json') ? index : chunk };
+    };
+    const allPics = await boot({ config, search: '?view=all&autoplay=1&controls=1', fetchHandler });
+    const video = allPics.get('gallery-video');
+    assert.ok(video.src.endsWith(`/${path}`));
+    assert.equal(allPics.state().slideshowPlaying, true);
+    video.error = { code: 2 };
+    await video.onerror();
+    assert.equal(allPics.state().slideshowPlaying, false);
+    assert.equal(allPics.state().isGridViewActive, true);
+    assert.deepEqual(allPics.state().mediaFiles, []);
+    assert.equal(allPics.get('grid-count').textContent, '0 Files • All Folders');
+    assert.equal(allPics.get('warning-overlay').style.display, 'flex');
+
+    const byFolder = await boot({ config, search: '?view=folders&controls=1', fetchHandler });
+    assert.deepEqual(byFolder.state().mediaFiles, []);
+    assert.equal(byFolder.get('warning-overlay').style.display, 'none');
+    const [album] = byFolder.get('thumbnail-grid').querySelectorAll('.album-card');
+    assert.equal(album.hidden, false);
+    await album.listeners.click();
+    assert.equal(byFolder.state().currentFolder, 'Album');
+    assert.equal(byFolder.state().mediaFiles.length, 1);
+
+    const incomplete = await boot({ config, search: '?view=all&controls=1', fetchHandler: (url, options) =>
+        url.endsWith('/album.json') ? { ok: false, status: 503 } : fetchHandler(url, options) });
+    assert.deepEqual(incomplete.state().mediaFiles, []);
+    assert.equal(incomplete.get('scan-failures').hidden, false);
+    assert.equal(incomplete.get('warning-overlay').style.display, 'none');
 });
 
 test('deletion preserves the forward and back entries of an active shuffle history', async () => {
