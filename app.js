@@ -127,15 +127,12 @@ async function compatibleVideoSource(filepath, signal) {
     return source;
 }
 
-async function videoFallbackUrl(filepath, signal) {
+async function videoFallbackUrl(filepath, signal, checkOriginal) {
     const source = await compatibleVideoSource(filepath, signal);
     if (!source || signal.aborted) return null;
     // Error 4 can also mean a 403/404 or an unreachable source. Confirm HTTP
     // availability before asking the optional server to spend CPU on decoding.
-    try {
-        await resilience.request(source.href, { signal, method: 'HEAD', timeout: 8000, body: 'text' });
-    } catch { return null; }
-    if (signal.aborted) return null;
+    if (await checkOriginal() !== 'available' || signal.aborted) return null;
     const url = new URL('/folderframe-api/transcode', location.href);
     url.searchParams.set('path', decodeURIComponent(source.pathname.slice('/photos/'.length)));
     return url.href;
@@ -508,6 +505,35 @@ let persistentManifestState = null;
 const persistentThumbnailUrls = new Map();
 const persistentExifUrls = new Map();
 const persistentVideoDurations = new Map();
+// Keep confirmations for the page session, independently of cached listings.
+const confirmedDeletions = new WeakMap();
+const restoredMediaQueue = resilience.createTaskQueue({ concurrency: 4 });
+
+function isGoneStatus(status) { return status === 404 || status === 410; }
+
+async function originalAvailability(file, signal) {
+    try {
+        await resilience.request(file, { method: 'HEAD', cache: 'no-store', body: null, timeout: 8000, signal });
+        return 'available';
+    } catch (error) {
+        return error.name === 'HTTPError' && isGoneStatus(error.status) ? 'gone' : 'unknown';
+    }
+}
+
+function excludeConfirmedDeletions(files) {
+    const deleted = confirmedDeletions.get(activeSource);
+    return deleted?.size ? files.filter(file => !deleted.has(file)) : files;
+}
+
+async function recheckListedDeletions(files, source, signal) {
+    const deleted = confirmedDeletions.get(source);
+    if (!deleted?.size) return;
+    await Promise.all(files.filter(file => deleted.has(file)).map(file => restoredMediaQueue.schedule(async () => {
+        if (await originalAvailability(file, signal) === 'available' && !signal.aborted && activeSource === source) {
+            deleted.delete(file);
+        }
+    }, { signal })));
+}
 let manifestFailureNotice = false;
 let runtimeDiscoveryMode = 'directory';
 
@@ -614,13 +640,15 @@ function applyManifestAssets(file, { thumbnail, exif, duration }) {
     else persistentVideoDurations.delete(file);
 }
 
-function listingFromManifest(record, expectedPath, manifestMetadata) {
-    const valid = validateManifestRecord(record, expectedPath);
+function manifestMediaUrl(path) { return mediaUrlFor(path.split('/').pop(), parentFolder(path)); }
+
+function listingFromManifest(record, expectedPath, manifestMetadata, valid = validateManifestRecord(record, expectedPath)) {
     if (!valid) return null;
-    const filePaths = valid.files.map(entry => {
-        const name = entry.path.split('/').pop();
-        const folder = parentFolder(entry.path);
-        const file = mediaUrlFor(name, folder);
+    const deleted = confirmedDeletions.get(activeSource);
+    const filePaths = [];
+    for (const entry of valid.files) {
+        const file = manifestMediaUrl(entry.path);
+        if (deleted?.has(file)) continue;
         const metadata = {
             date: Number.isFinite(entry.mtime) ? entry.mtime : null,
             captureDate: Number.isFinite(entry.captureDate) ? entry.captureDate : null,
@@ -631,8 +659,8 @@ function listingFromManifest(record, expectedPath, manifestMetadata) {
         };
         manifestMetadata?.set(file, metadata);
         applyManifestAssets(file, metadata);
-        return file;
-    });
+        filePaths.push(file);
+    }
     const listedFiles = new Set(filePaths);
     for (const file of persistentVideoDurations.keys()) {
         const relative = settingsApi.relativeMediaPath(activeSource, file);
@@ -739,13 +767,22 @@ async function loadPersistentChunk(topFolder, signal) {
     return promise;
 }
 
-async function persistentDirectoryListing(folder, { signal, includeFolderDates, manifestMetadata }) {
+async function persistentDirectoryListing(folder, { signal, includeFolderDates, manifestMetadata, recheckDeleted }) {
     const normalized = safeManifestPath(folder, { allowEmpty: true });
     if (normalized === null) return null;
+    const source = activeSource;
+    const readRecord = async record => {
+        const valid = validateManifestRecord(record, normalized);
+        if (valid && recheckDeleted && confirmedDeletions.get(source)?.size) {
+            await recheckListedDeletions(valid.files.map(entry => manifestMediaUrl(entry.path)), source, signal);
+        }
+        if (signal?.aborted || activeSource !== source) throw resilience.abortError();
+        return listingFromManifest(record, normalized, manifestMetadata, valid);
+    };
     const index = await ensurePersistentManifest(signal);
     if (!index) return null;
     if (!normalized) {
-        const listing = listingFromManifest(index.root, '', manifestMetadata);
+        const listing = await readRecord(index.root);
         if (!listing && isManifestOnlySource()) {
             throw persistentManifestError('The published media index root record is invalid.');
         }
@@ -758,7 +795,7 @@ async function persistentDirectoryListing(folder, { signal, includeFolderDates, 
     const topFolder = normalized.split('/')[0];
     const chunk = await loadPersistentChunk(topFolder, signal);
     if (!chunk) return null;
-    const listing = listingFromManifest(chunk.directories[normalized], normalized, manifestMetadata);
+    const listing = await readRecord(chunk.directories[normalized]);
     if (!listing && isManifestOnlySource()) {
         throw persistentManifestError(`The published media index has no valid record for “${normalized}”.`);
     }
@@ -1639,7 +1676,7 @@ async function sniffContainer(filepath, signal) {
         return { container: detectContainer(data), data };
     } catch (error) {
         if (signal?.aborted || error.name === 'AbortError') throw error;
-        return { container: 'unknown', data: null };
+        return { container: 'unknown', data: null, error };
     }
 }
 
@@ -1718,6 +1755,7 @@ async function getSpecialImageURL(filepath, signal, kind = 'viewer') {
 }
 
 async function scanDirectory(folder = currentFolder, options = {}) {
+    const source = activeSource;
     const url = currentDirectoryUrl(folder);
     const normalized = folder.split('/').filter(Boolean).join('/');
     let directoryMtime = null;
@@ -1739,7 +1777,7 @@ async function scanDirectory(folder = currentFolder, options = {}) {
         if (directoryMtime != null && cached?.mtime === directoryMtime &&
             Array.isArray(cached.files) && Array.isArray(cached.folders)) {
             cached.checked = Date.now();
-            return { filePaths: cached.files.map(file => file.path), folderNames: [...cached.folders], ignored: Boolean(cached.ignored) };
+            return { filePaths: excludeConfirmedDeletions(cached.files.map(file => file.path)), folderNames: [...cached.folders], ignored: Boolean(cached.ignored) };
         }
     }
     const html = await resilience.request(url, { cache: 'no-store', timeout: DIRECTORY_TIMEOUT, ...options });
@@ -1783,7 +1821,8 @@ async function scanDirectory(folder = currentFolder, options = {}) {
         saveScanManifest();
     }
 
-    return { filePaths, folderNames, ignored };
+    if (options.recheckDeleted) await recheckListedDeletions(filePaths, source, options.signal);
+    return { filePaths: excludeConfirmedDeletions(filePaths), folderNames, ignored };
 }
 
 async function scanDirectoryRecursive(folder = currentFolder, visited = new Set(), listing = null, signal, onBatch = null, options = {}) {
@@ -1837,7 +1876,7 @@ async function scanDirectoryRecursive(folder = currentFolder, visited = new Set(
             try {
                 dir = item.listing || await scanDirectory(normalized, {
                     signal, bypassCache: options.bypassCache, onDiscovery: options.onDiscovery,
-                    manifestMetadata: options.manifestMetadata
+                    manifestMetadata: options.manifestMetadata, recheckDeleted: options.recheckDeleted
                 });
             } catch (error) {
                 if (signal?.aborted || error?.name === 'AbortError') throw error;
@@ -1991,6 +2030,7 @@ async function sortMediaFiles(files, mode, refreshDates = false, signal, manifes
         const worker = async () => {
             while (cursor < files.length) {
                 const file = files[cursor++];
+                if (confirmedDeletions.get(activeSource)?.has(file)) continue;
                 const indexed = manifestMetadata?.get(file);
                 const indexedDate = effectiveDate(file, indexed);
                 if (Number.isFinite(indexedDate)) {
@@ -2021,7 +2061,7 @@ async function sortMediaFiles(files, mode, refreshDates = false, signal, manifes
                     fromManifest: false
                 };
                 dates.set(file, effectiveDate(file, updated));
-                if (!controller.signal.aborted) modifiedDateCache.set(file, updated);
+                if (!controller.signal.aborted && !confirmedDeletions.get(activeSource)?.has(file)) modifiedDateCache.set(file, updated);
             }
         };
         await Promise.all(Array.from({ length: Math.min(4, files.length) }, worker));
@@ -2108,16 +2148,60 @@ function parentFolder(folder) {
 }
 
 function isMissingFolderError(error) {
-    return error?.name === 'HTTPError' && (error.status === 404 || error.status === 410);
+    return error?.name === 'HTTPError' && isGoneStatus(error.status);
 }
 
-function replaceMediaFiles(files) {
-    const viewed = mediaFiles[currentIndex];
+function replaceMediaFiles(files, viewed = mediaFiles[currentIndex]) {
     mediaFiles = files;
     const retainedIndex = files.indexOf(viewed);
     currentIndex = retainedIndex >= 0 ? retainedIndex : Math.min(currentIndex, Math.max(0, files.length - 1));
     reconcileShuffleHistory();
     return retainedIndex >= 0;
+}
+
+function updateEmptyGalleryWarning(failedFolders = []) {
+    const empty = !failedFolders.length && !mediaFiles.length && (!subfolders.length || !controlsEnabled);
+    emptyFolderNotice = Boolean(empty && currentFolder);
+    $('warning-title').textContent = emptyFolderNotice ? 'Album Is Empty' : 'No Media Detected';
+    $('warning-message').textContent = emptyFolderNotice
+        ? 'No supported photos or videos remain in this album.'
+        : (empty && isManifestOnlySource()
+            ? 'The published media index contains no supported media. Regenerate and redeploy the index after adding files.'
+            : 'No supported media found in the selected folder/view.');
+    showWarning(empty);
+}
+
+function removeConfirmedMedia(file, { advance = false } = {}) {
+    const index = mediaFiles.indexOf(file);
+    if (index < 0) return;
+    let deleted = confirmedDeletions.get(activeSource);
+    if (!deleted) confirmedDeletions.set(activeSource, deleted = new Set());
+    deleted.add(file);
+
+    // Choose the successor while shuffle still knows which history entry was current.
+    const successor = advance && mediaFiles.length > 1
+        ? (shuffleEnabled ? nextShuffledFile() : mediaFiles[(index + 1) % mediaFiles.length]) : null;
+    const remaining = excludeConfirmedDeletions(mediaFiles);
+    if (fileDateMissingCount && index >= mediaFiles.length - fileDateMissingCount) {
+        fileDateMissingCount--;
+        updateFileSortButton();
+    }
+    exifSummaryCache.delete(persistentExifUrls.get(file));
+    applyManifestAssets(file, {});
+    modifiedDateCache.delete(file);
+    removeCacheEntry(file);
+    loadedGallery?.metadata?.delete(file);
+    if (loadedGallery) loadedGallery.files = excludeConfirmedDeletions(loadedGallery.files);
+    replaceMediaFiles(remaining, successor ?? mediaFiles[currentIndex]);
+    setScanStatus(`Removed unavailable file: ${decodeURIComponent(file.split('/').pop())}`, true);
+
+    if (successor) {
+        showMedia(currentIndex, { automaticPlayback: true });
+    } else {
+        if (!remaining.length) stopSlideshow();
+        updateEmptyGalleryWarning();
+        renderGridView();
+    }
 }
 
 function handleMissingFolder(folder) {
@@ -2181,8 +2265,9 @@ async function loadGallery({ preserveView = true, forceCacheClear = false, silen
     try {
         const listing = await scanDirectory(folder, {
             signal: session.signal, bypassCache: forceCacheClear, onDiscovery: noteDiscovery,
-            includeFolderDates: mode === 'folders', manifestMetadata
+            includeFolderDates: mode === 'folders', manifestMetadata, recheckDeleted: forceCacheClear
         });
+        if (!current()) return;
         // Publish a bounded first batch as soon as the current directory is known.
         // Recursive discovery and final sorting continue below; viewer refreshes stay atomic.
         const progressive = mode === 'all' && isGridViewActive && !silent;
@@ -2197,10 +2282,10 @@ async function loadGallery({ preserveView = true, forceCacheClear = false, silen
             // (below) then decides whether this particular publish can extend
             // the grid in place instead of a full teardown-and-rebuild.
             const now = Date.now();
-            if (!progressive || !current() || (!force && (unpublished < 400 || now - lastPublish < 2000))) return;
+            if (!progressive || !current() || !isGridViewActive || (!force && (unpublished < 400 || now - lastPublish < 2000))) return;
             lastPublish = now;
             const previousMediaFiles = mediaFiles;
-            const preview = Array.from(discovered);
+            const preview = excludeConfirmedDeletions(Array.from(discovered));
             mediaFiles = isDateSort(fileOrder) ? preview : preview.sort(nameSortComparator(fileOrder, compareFilenames));
             subfolders = listing.folderNames;
             unpublished = 0;
@@ -2208,16 +2293,17 @@ async function loadGallery({ preserveView = true, forceCacheClear = false, silen
             renderBreadcrumb();
             updateGridView(previousMediaFiles);
         };
-        if (progressive && listing.filePaths.length) {
+        const directFiles = excludeConfirmedDeletions(listing.filePaths);
+        if (progressive && directFiles.length && isGridViewActive) {
             // The virtual grid remains bounded even if the directory itself is enormous.
-            mediaFiles = isDateSort(fileOrder) ? listing.filePaths.slice(0, GRID_BATCH_SIZE)
-                : firstFilesByName(listing.filePaths, fileOrder);
+            mediaFiles = isDateSort(fileOrder) ? directFiles.slice(0, GRID_BATCH_SIZE)
+                : firstFilesByName(directFiles, fileOrder);
             subfolders = listing.folderNames;
             showWarning(false);
             renderBreadcrumb();
             renderGridView();
         }
-        const discovered = new Set(listing.filePaths);
+        const discovered = new Set(directFiles);
         // Rough determinate progress: the initial listing already tells us how
         // many top-level sibling folders exist under this album, so completion
         // of each one's subtree (success or handled failure) can drive a real
@@ -2233,7 +2319,7 @@ async function loadGallery({ preserveView = true, forceCacheClear = false, silen
             }, {
                 bypassCache: forceCacheClear,
                 onDiscovery: noteDiscovery,
-                manifestMetadata,
+                manifestMetadata, recheckDeleted: forceCacheClear,
                 onTopComplete: () => {
                     if (!current() || !totalTopFolders) return;
                     completedTopFolders++;
@@ -2248,7 +2334,7 @@ async function loadGallery({ preserveView = true, forceCacheClear = false, silen
         if (previous && result.failedFolders.length) {
             const unavailable = result.failedFolders.map(path => currentDirectoryUrl(path));
             const discoveredFiles = new Set(result.files);
-            for (const file of previous.files) {
+            for (const file of excludeConfirmedDeletions(previous.files)) {
                 if (discoveredFiles.has(file) || !unavailable.some(prefix => file.startsWith(prefix))) continue;
                 result.files.push(file);
                 const metadata = previous.metadata?.get(file);
@@ -2259,14 +2345,20 @@ async function loadGallery({ preserveView = true, forceCacheClear = false, silen
             }
         }
         const [sorted, sortedFolders] = await Promise.all([
-            sortMediaFiles(result.files, fileOrder, forceCacheClear, session.signal, manifestMetadata),
+            sortMediaFiles(excludeConfirmedDeletions(result.files), fileOrder, forceCacheClear, session.signal, manifestMetadata),
             mode === 'folders' ? sortFolderNames(listing, folder, folderOrder, session.signal) : listing.folderNames
         ]);
         if (!current()) return;
+        // A viewer failure may have confirmed deletion while date lookups ran.
+        const sortedFiles = excludeConfirmedDeletions(sorted.files);
+        if (sortedFiles.length !== sorted.files.length && sorted.missingCount) {
+            sorted.missingCount = excludeConfirmedDeletions(sorted.files.slice(-sorted.missingCount)).length;
+        }
+        for (const file of confirmedDeletions.get(activeSource) || []) manifestMetadata?.delete(file);
         const wasGrid = isGridViewActive;
-        const changed = JSON.stringify(sorted.files) !== JSON.stringify(mediaFiles) ||
+        const changed = JSON.stringify(sortedFiles) !== JSON.stringify(mediaFiles) ||
             JSON.stringify(sortedFolders) !== JSON.stringify(subfolders);
-        const retained = replaceMediaFiles(sorted.files);
+        const retained = replaceMediaFiles(sortedFiles);
         subfolders = sortedFolders;
         galleryFolderDates = listing.folderDates ?? null;
         loadedGallery = { source: activeSource, folder, mode, files: mediaFiles, metadata: manifestMetadata };
@@ -2279,16 +2371,7 @@ async function loadGallery({ preserveView = true, forceCacheClear = false, silen
         showScanFailures(result.failedFolders);
         failedNavigation = null;
         missingFolderRecovery = null;
-        const empty = !result.failedFolders.length && mediaFiles.length === 0 &&
-            (subfolders.length === 0 || !controlsEnabled);
-        emptyFolderNotice = Boolean(empty && folder);
-        $('warning-title').textContent = emptyFolderNotice ? 'Album Is Empty' : 'No Media Detected';
-        $('warning-message').textContent = emptyFolderNotice
-            ? 'No supported photos or videos remain in this album.'
-            : (empty && isManifestOnlySource()
-                ? 'The published media index contains no supported media. Regenerate and redeploy the index after adding files.'
-                : 'No supported media found in the selected folder/view.');
-        showWarning(empty);
+        updateEmptyGalleryWarning(result.failedFolders);
         renderBreadcrumb();
         setScanStatus(result.failedFolders.length ? 'Scan incomplete — some folders unavailable' :
             (usedManifest ? 'Using published library' :
@@ -2944,6 +3027,7 @@ function renderGridView() {
         else {
             mediaLoadId++;
             stopSlideshow();
+            isGridViewActive = true;
             video.pause();
             viewport.style.display = 'none';
         }
@@ -3163,37 +3247,17 @@ function renderGridView() {
             caption.textContent = filename;
         }
         item.appendChild(caption);
+        let checkingOriginal = false;
         item.addEventListener('click', async () => {
-            const current = mediaFiles.indexOf(file);
-            if (current < 0) return;
+            if (!mediaFiles.includes(file) || checkingOriginal || session.controller.signal.aborted) return;
             // Generated previews can outlive moved/deleted originals. Verify
             // only on activation, never by probing every tile during a scan.
             if (persistentThumbnailUrl(file)) {
-                const controller = new AbortController();
-                const timer = setTimeout(() => controller.abort(), DIRECTORY_TIMEOUT);
-                try {
-                    const response = await fetch(file, { method: 'HEAD', cache: 'no-store', signal: controller.signal });
-                    if (response.status === 404 || response.status === 410) {
-                        applyManifestAssets(file, {});
-                        modifiedDateCache.delete(file);
-                        loadedGallery?.metadata?.delete(file);
-                        if (loadedGallery?.files.includes(file)) {
-                            loadedGallery.files = loadedGallery.files.filter(candidate => candidate !== file);
-                        }
-                        const index = mediaFiles.indexOf(file);
-                        if (fileDateMissingCount && index >= mediaFiles.length - fileDateMissingCount) {
-                            fileDateMissingCount--;
-                            updateFileSortButton();
-                        }
-                        mediaFiles = mediaFiles.filter(candidate => candidate !== file);
-                        setScanStatus(`Removed unavailable file: ${filename}`, true);
-                        renderGridView();
-                        return;
-                    }
-                } catch {
-                    // Unsupported HEAD, CORS, timeout, and offline failures are
-                    // inconclusive; preserve existing open-and-recover behavior.
-                } finally { clearTimeout(timer); }
+                checkingOriginal = true;
+                const availability = await originalAvailability(file, session.controller.signal);
+                checkingOriginal = false;
+                if (session.controller.signal.aborted) return;
+                if (availability === 'gone') { removeConfirmedMedia(file); return; }
             }
             const latest = mediaFiles.indexOf(file);
             if (latest >= 0) enterFullScreenViewer(latest);
@@ -3495,6 +3559,21 @@ function showMedia(index, { preservePhotoInfo = false, automaticPlayback = false
     cancelSlideshowTimer();
     currentIndex = (index + mediaFiles.length) % mediaFiles.length;
     const filepath = mediaFiles[currentIndex];
+    let originalCheck;
+    let handlingFailure = false;
+    const checkOriginal = () => originalCheck ??= originalAvailability(filepath, session.controller.signal);
+    const failMedia = async (kind, error, { verifyOriginal = true } = {}) => {
+        if (!isCurrent() || handlingFailure) return;
+        handlingFailure = true;
+        clearWatchdog();
+        const originalHttpError = error?.name === 'HTTPError' && error.url === filepath;
+        const canCheck = verifyOriginal && !['AbortError', 'NotAllowedError', 'TimeoutError'].includes(error?.name);
+        const gone = canCheck && (originalHttpError ? isGoneStatus(error.status) : await checkOriginal() === 'gone');
+        if (!isCurrent()) return;
+        if (gone) {
+            removeConfirmedMedia(filepath, { advance: slideshowPlaying });
+        } else showMediaError(kind, filepath, error);
+    };
     const filename = decodeURIComponent(filepath.split('/').pop());
     const displayName = galleryViewMode === 'all'
         ? settingsApi.relativeMediaPath(activeSource, filepath)
@@ -3539,12 +3618,12 @@ function showMedia(index, { preservePhotoInfo = false, automaticPlayback = false
         video.onpause = clearWatchdog;
         video.oncanplay = video.onplaying = () => { if (isCurrent() && !mediaFailed) { clearWatchdog(); setMediaLoading(); } };
         const tryCompatiblePlayback = async ({ automaticFallback = automatic } = {}) => {
-            if (!isCurrent() || session.videoMode !== 'original' || session.videoFallbackAttempted) return false;
+            if (!isCurrent() || handlingFailure || session.videoMode !== 'original' || session.videoFallbackAttempted) return false;
             session.videoFallbackAttempted = true;
             session.videoFallbackPending = true;
             btnCompatiblePlayback.hidden = true;
             clearWatchdog();
-            const fallback = await videoFallbackUrl(filepath, session.controller.signal).catch(() => null);
+            const fallback = await videoFallbackUrl(filepath, session.controller.signal, checkOriginal).catch(() => null);
             session.videoFallbackPending = false;
             if (!isCurrent() || !fallback) return false;
             session.videoMode = 'transcoded';
@@ -3562,25 +3641,29 @@ function showMedia(index, { preservePhotoInfo = false, automaticPlayback = false
                 setViewerOptionsOpen(false);
                 btnViewerOptions.focus();
                 if (!await tryCompatiblePlayback({ automaticFallback: false }) && isCurrent()) {
-                    showMediaError(livePhoto ? 'live-photo' : 'video', filepath);
+                    await failMedia(livePhoto ? 'live-photo' : 'video');
                 }
             };
             if (!viewerOptionsMenu.hidden) void session.offerCompatiblePlayback();
         }
         video.onerror = async () => {
-            if (!isCurrent() || session.videoFallbackPending) return;
+            if (!isCurrent() || session.videoFallbackPending || handlingFailure) return;
             const error = video.error;
             if ([3, 4].includes(error?.code) && await tryCompatiblePlayback()) return;
-            if (isCurrent()) showMediaError(livePhoto ? 'live-photo' : 'video', filepath, error);
+            await failMedia(livePhoto ? 'live-photo' : 'video', error, {
+                verifyOriginal: session.videoMode === 'original' && error?.code !== 1
+            });
         };
         const playbackMode = session.videoMode;
         const canHandlePlayResult = () => isCurrent() && session.videoMode === playbackMode &&
-            !session.videoFallbackPending && !mediaFailed && (!automatic || unattendedPlaybackActive());
+            !session.videoFallbackPending && !handlingFailure && !mediaFailed && (!automatic || unattendedPlaybackActive());
         const reportPlayFailure = err => {
             // Format errors are handled by MediaError, never inferred from a
             // rejected play() promise (which can simply be autoplay denial).
             if (canHandlePlayResult() && err.name !== 'AbortError' && err.name !== 'NotSupportedError' &&
-                (!session.videoFallbackAttempted || err.name === 'NotAllowedError')) showMediaError(livePhoto ? 'live-photo' : 'video', filepath, err);
+                (!session.videoFallbackAttempted || err.name === 'NotAllowedError')) return failMedia(livePhoto ? 'live-photo' : 'video', err, {
+                    verifyOriginal: session.videoMode === 'original'
+                });
         };
         const startedWithSound = !video.muted;
         video.play().catch(err => {
@@ -3626,7 +3709,7 @@ function showMedia(index, { preservePhotoInfo = false, automaticPlayback = false
         img.onerror = async () => {
             if (!isCurrent()) return;
             if (isHeicFile(filepath)) {
-                if (session.heicFallbackAttempted) return showMediaError('heic', filepath);
+                if (session.heicFallbackAttempted) return failMedia('heic');
                 session.heicFallbackAttempted = true;
                 clearWatchdog();
                 setMediaLoading('Preparing HEIC image…');
@@ -3642,7 +3725,7 @@ function showMedia(index, { preservePhotoInfo = false, automaticPlayback = false
                     if (isQuickTimeReclassification(error)) {
                         const url = URL.createObjectURL(new Blob([error.data], { type: 'video/quicktime' }));
                         playVideoSource(url, true, url);
-                    } else showMediaError('heic', filepath, error);
+                    } else await failMedia('heic', error);
                 }
                 return;
             }
@@ -3653,7 +3736,7 @@ function showMedia(index, { preservePhotoInfo = false, automaticPlayback = false
             if (!isCurrent()) return;
             if (sniffed?.container === 'quicktime') playVideoSource(filepath, true);
             else if (sniffed?.container === 'heic') {
-                if (session.heicFallbackAttempted) return showMediaError('heic', filepath);
+                if (session.heicFallbackAttempted) return failMedia('heic');
                 session.heicFallbackAttempted = true;
                 clearWatchdog();
                 setMediaLoading('Preparing HEIC image…');
@@ -3667,9 +3750,9 @@ function showMedia(index, { preservePhotoInfo = false, automaticPlayback = false
                     if (isQuickTimeReclassification(error)) {
                         const url = URL.createObjectURL(new Blob([error.data], { type: 'video/quicktime' }));
                         playVideoSource(url, true, url);
-                    } else showMediaError('heic', filepath, error);
+                    } else await failMedia('heic', error);
                 }
-            } else showMediaError('image', filepath);
+            } else await failMedia('image', sniffed?.error);
         };
 
         // Actual native loading is the capability test, including HEIC/HEIF.
@@ -3807,13 +3890,10 @@ function showShuffleHistoryEntry(options) {
     if (index >= 0) showMedia(index, options);
 }
 
-function nextMedia(options) {
-    if (!shuffleEnabled || mediaFiles.length <= 1) return showMedia(currentIndex + 1, options);
+function nextShuffledFile() {
     ensureShuffleHistory();
     if (shuffleHistoryIndex < shuffleHistory.length - 1) {
-        shuffleHistoryIndex++;
-        showShuffleHistoryEntry(options);
-        return;
+        return shuffleHistory[++shuffleHistoryIndex];
     }
     const seen = new Set(shuffleHistory);
     let candidates = mediaFiles.filter(file => file !== mediaFiles[currentIndex] && !seen.has(file));
@@ -3823,7 +3903,12 @@ function nextMedia(options) {
     shuffleHistory.push(next);
     if (shuffleHistory.length > SHUFFLE_HISTORY_LIMIT) shuffleHistory.shift();
     shuffleHistoryIndex = shuffleHistory.length - 1;
-    showShuffleHistoryEntry(options);
+    return next;
+}
+
+function nextMedia(options) {
+    if (!shuffleEnabled || mediaFiles.length <= 1) return showMedia(currentIndex + 1, options);
+    if (nextShuffledFile()) showShuffleHistoryEntry(options);
 }
 
 function prevMedia({ preservePhotoInfo = false } = {}) {

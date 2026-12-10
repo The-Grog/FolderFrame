@@ -1254,10 +1254,12 @@ Fullscreen and autoplay remain subject to browser policies.
 
 The viewer shows recovery guidance for image and video failures. Retry reloads
 the file, Next file moves on, Gallery returns to the grid, and Open original
-opens the source in a separate tab. A running slideshow skips failed media after
-3 seconds (or retries if there is only one file); Pause stops automatic skipping.
-Manual browsing does not advance automatically. Browser-blocked autoplay is reported separately
-from network and decoding errors. Originals are never modified.
+opens the source in a separate tab. When the original returns HTTP 404 or 410,
+FolderFrame removes it for the current page session. A running slideshow advances
+immediately, while paused or manual viewing returns to the gallery. Other
+playback failures keep the usual three-second skip or retry delay while the
+slideshow is running. If a removed file is restored at the same URL, use Refresh
+to check it again when it appears in the listing. Originals are never modified.
 
 -   Open browser Developer Tools and check the Console.
 

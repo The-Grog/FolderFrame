@@ -28,7 +28,7 @@
                     if (signal?.aborted) throw abortError();
                     const response = await fetch(url, { ...options, signal: controller.signal });
                     if (!response.ok) throw httpError(response, url);
-                    return await response[body]();
+                    return body === null ? response : await response[body]();
                 })()
             ]);
         } finally {

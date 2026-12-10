@@ -2772,7 +2772,7 @@ test('compatible playback can recover a video with no native decode error', asyn
 
 test('static playback leaves compatible action hidden and offers the original', async () => {
     const app = await boot();
-    app.context.fetch = async () => ({ ok: false, status: 404 });
+    app.context.fetch = async (_url, options) => options.method === 'HEAD' ? { ok: true } : { ok: false, status: 404 };
     vm.runInContext("mediaFiles = ['https://example.test/photos/clip.ASF']; enterFullScreenViewer(0); setViewerOptionsOpen(true)", app.context);
     await flushAlbumCover();
     assert.equal(app.get('btn-compatible-playback').hidden, true);
@@ -2790,7 +2790,8 @@ test('unavailable originals and services, network errors, and autoplay denial do
         const requests = [];
         app.context.fetch = async (url, options) => {
             requests.push(url);
-            return { ok: failure !== 'service' && !(failure === 'missing' && options.method === 'HEAD'), status: 404,
+            const ok = options.method === 'HEAD' ? failure !== 'missing' : failure !== 'service';
+            return { ok, status: ok ? 200 : 404,
                 json: async () => ({ videoTranscode: true, mediaPath: '/photos/' }), text: async () => '' };
         };
         const video = app.get('gallery-video');
@@ -2800,8 +2801,11 @@ test('unavailable originals and services, network errors, and autoplay denial do
         if (failure === 'autoplay') await Promise.resolve();
         else { video.error = { code: failure === 'network' ? 2 : 4 }; await video.onerror(); }
         assert.equal(vm.runInContext('viewerSession?.videoMode', app.context), undefined);
-        assert.equal(app.get('video-error-overlay').style.display, 'flex');
-        if (['network', 'autoplay', 'off'].includes(failure)) assert.equal(requests.length, 0);
+        assert.equal(app.get('video-error-overlay').style.display, failure === 'missing' ? 'none' : 'flex');
+        if (['network', 'off', 'missing'].includes(failure)) {
+            assert.equal(requests.filter(url => url.endsWith('/clip.mp4')).length, 1);
+        }
+        if (failure === 'autoplay') assert.equal(requests.length, 0);
     }
 });
 
@@ -3671,6 +3675,192 @@ test('confirmed missing originals remove stale generated-thumbnail tiles on acti
     assert.equal(app.state().isGridViewActive, true);
 });
 
+test('a viewer failure confirms 404 or 410 once and advances from A through missing B to C', async () => {
+    for (const status of [404, 410]) {
+        const app = await boot({ search: '?autoplay=1', mediaEntries: ['a.jpg', 'b.mp4', 'c.jpg'] });
+        const requests = [], timers = [];
+        app.context.fetch = async (url, { method }) => { requests.push([url, method]); return { ok: false, status }; };
+        app.context.setTimeout = (fn, delay) => timers.push({ fn, delay });
+        app.get('nav-right').listeners.click();
+        const video = app.get('gallery-video');
+        video.error = { code: 2 };
+        const failed = video.onerror;
+        const loadId = vm.runInContext('mediaLoadId', app.context);
+        await Promise.all([failed(), failed()]);
+        assert.deepEqual(requests, [['https://example.test/frame/photos/b.mp4', 'HEAD']]);
+        assert.equal(vm.runInContext('mediaLoadId', app.context), loadId + 1);
+        assert.match(app.get('gallery-image').src, /c\.jpg$/);
+        assert.equal(app.get('media-index').textContent, '2 / 2');
+        assert.equal(app.state().slideshowPlaying, true);
+        assert.ok(!timers.some(timer => timer.delay === 3000));
+        app.get('nav-left').listeners.click();
+        assert.match(app.get('gallery-image').src, /a\.jpg$/);
+    }
+});
+
+test('a 410 from the original image request skips deletion verification HEAD', async () => {
+    const app = await boot({ search: '?autoplay=1', mediaEntries: ['a.jpg', 'b.jpg', 'c.jpg'] });
+    const requests = [];
+    app.context.fetch = async (url, { method, headers }) => {
+        requests.push([url, method, headers?.Range]);
+        return { ok: false, status: 410 };
+    };
+    app.get('nav-right').listeners.click();
+    await app.get('gallery-image').onerror();
+    assert.deepEqual(requests, [['https://example.test/frame/photos/b.jpg', undefined, 'bytes=0-63']]);
+    assert.match(app.get('gallery-image').src, /c\.jpg$/);
+    assert.equal(app.state().mediaFiles.length, 2);
+});
+
+test('an inconclusive original HEAD keeps the failed video and uses the normal error path', async () => {
+    for (const status of [403, 405, 503]) {
+        const app = await boot({ search: '?autoplay=1', mediaEntries: ['a.mp4', 'b.jpg'] });
+        app.context.fetch = async () => ({ ok: false, status });
+        const video = app.get('gallery-video');
+        video.error = { code: 2 };
+        await video.onerror();
+        assert.equal(app.state().mediaFiles.length, 2);
+        assert.equal(app.get('video-error-overlay').style.display, 'flex');
+        assert.match(app.get('media-error-status').textContent, /skipping this file in 3 seconds/);
+    }
+});
+
+test('a stalled original HEAD times out without removing the video', async () => {
+    const app = await boot({ search: '?autoplay=1', mediaEntries: ['a.mp4', 'b.jpg'] });
+    const timers = new Map(); let id = 100, signal;
+    app.context.setTimeout = (fn, delay) => { timers.set(++id, { fn, delay }); return id; };
+    app.context.clearTimeout = timer => timers.delete(timer);
+    app.context.fetch = (_url, options) => { signal = options.signal; return new Promise(() => {}); };
+    const video = app.get('gallery-video');
+    video.error = { code: 2 };
+    const pending = video.onerror();
+    assert.ok(![...timers.values()].some(timer => timer.delay === 3000));
+    [...timers.values()].find(timer => timer.delay === 8000).fn();
+    await pending;
+    assert.equal(signal.aborted, true);
+    assert.equal(app.state().mediaFiles.length, 2);
+    assert.equal(app.get('video-error-overlay').style.display, 'flex');
+    assert.ok([...timers.values()].some(timer => timer.delay === 3000));
+});
+
+test('navigation cancels deletion checks and pausing prevents automatic advancement', async () => {
+    for (const action of ['navigate', 'pause']) {
+        const app = await boot({ search: '?autoplay=1', mediaEntries: ['a.jpg', 'b.mp4', 'c.jpg'] });
+        let respond, signal;
+        app.context.fetch = (_url, options) => new Promise(resolve => { respond = resolve; signal = options.signal; });
+        app.get('nav-right').listeners.click();
+        const video = app.get('gallery-video');
+        video.error = { code: 2 };
+        const pending = video.onerror();
+        app.get(action === 'navigate' ? 'nav-right' : 'btn-play-pause').listeners.click();
+        assert.equal(signal.aborted, action === 'navigate');
+        respond({ ok: false, status: 404 });
+        await pending;
+        if (action === 'navigate') {
+            assert.match(app.get('gallery-image').src, /c\.jpg$/);
+            assert.equal(app.state().mediaFiles.length, 3);
+        } else {
+            assert.equal(app.state().slideshowPlaying, false);
+            assert.equal(app.state().isGridViewActive, true);
+            assert.equal(app.state().mediaFiles.length, 2);
+            assert.equal(app.get('gallery-image').src, '');
+        }
+    }
+});
+
+test('deleting the only viewer item stops playback and shows the empty gallery', async () => {
+    for (const controls of [true, false]) {
+        const app = await boot({ search: `?autoplay=1&controls=${Number(controls)}`, mediaEntries: ['only.mp4'] });
+        app.context.fetch = async () => ({ ok: false, status: 410 });
+        const video = app.get('gallery-video');
+        video.error = { code: 2 };
+        await video.onerror();
+        assert.deepEqual(app.state().mediaFiles, []);
+        assert.equal(app.state().slideshowPlaying, false);
+        assert.equal(app.state().isGridViewActive, true);
+        assert.equal(app.get('warning-overlay').style.display, 'flex');
+        if (controls) assert.equal(app.get('grid-count').textContent, '0 Files');
+    }
+});
+
+test('deletion preserves the forward and back entries of an active shuffle history', async () => {
+    const app = await boot({ search: '?autoplay=1', mediaEntries: ['a.jpg', 'b.mp4', 'c.jpg', 'd.jpg'] });
+    app.context.fetch = async () => ({ ok: false, status: 404 });
+    vm.runInContext('showMedia(1); shuffleEnabled = true; shuffleHistory = [mediaFiles[0], mediaFiles[1], mediaFiles[3], mediaFiles[2]]; shuffleHistoryIndex = 1', app.context);
+    const video = app.get('gallery-video');
+    video.error = { code: 2 };
+    await video.onerror();
+    assert.match(app.get('gallery-image').src, /d\.jpg$/);
+    app.get('nav-left').listeners.click();
+    await flushAlbumCover();
+    assert.match(app.get('gallery-image').src, /a\.jpg$/);
+    app.get('nav-right').listeners.click();
+    await flushAlbumCover();
+    assert.match(app.get('gallery-image').src, /d\.jpg$/);
+    app.get('nav-right').listeners.click();
+    await flushAlbumCover();
+    assert.match(app.get('gallery-image').src, /c\.jpg$/);
+});
+
+test('stale manifest refresh cannot reinsert a removed original until an explicit Refresh verifies restoration', async () => {
+    const config = normalizeConfigCopy({ manifestPath: 'library.json', thumbnailPath: 'thumbs/', discoveryMode: 'manifest' });
+    const original = '/frame/photos/Album/b.mp4';
+    const index = { version: 1, root: { path: '', folders: ['Album'], files: [{ path: 'a.jpg' }, { path: 'c.jpg' }] },
+        chunks: { Album: { file: 'chunks/album.json' } } };
+    const chunk = { version: 1, root: 'Album', directories: { Album: { path: 'Album', folders: [], files: [
+        { path: 'Album/b.mp4', mtime: 5, thumbnailPath: 'Album/b.webp', duration: 42 }
+    ] } } };
+    const heads = [];
+    let originalStatus = 404, chunkStatus = 200, indexReads = 0;
+    const app = await boot({ config, search: '?view=all&autoplay=1', fetchHandler: async (url, { method }) => {
+        const path = new URL(url).pathname;
+        if (method === 'HEAD') {
+            heads.push(path);
+            return { ok: originalStatus === 200, status: originalStatus };
+        }
+        if (path.endsWith('/library.json')) { indexReads++; return { ok: true, json: async () => index }; }
+        return { ok: chunkStatus === 200, status: chunkStatus, json: async () => chunk };
+    } });
+    const names = () => app.state().mediaFiles.map(url => url.split('/').pop());
+    const tileNames = () => app.get('thumbnail-grid').querySelectorAll('.media-tile').map(tile => tile.attributes['aria-label']);
+    app.get('nav-right').listeners.click();
+    const video = app.get('gallery-video');
+    video.error = { code: 2 };
+    await video.onerror();
+    assert.deepEqual(names(), ['a.jpg', 'c.jpg']);
+    assert.match(app.get('gallery-image').src, /c\.jpg$/);
+    chunkStatus = 503;
+    await vm.runInContext('loadGallery({ silent: true })', app.context);
+    assert.deepEqual(names(), ['a.jpg', 'c.jpg'], 'failed-subtree recovery cannot restore the deletion');
+    chunkStatus = 200;
+    vm.runInContext('renderGridView()', app.context);
+    await vm.runInContext('loadGallery()', app.context);
+    assert.deepEqual(tileNames(), ['Open a.jpg', 'Open c.jpg']);
+    assert.deepEqual(heads, [original], 'ordinary scans do not recheck deleted files');
+    await app.get('btn-refresh-grid').listeners.click();
+    assert.deepEqual(names(), ['a.jpg', 'c.jpg']);
+    assert.ok(indexReads >= 4, 'Refresh actually reads the stale manifest');
+    assert.deepEqual(heads, [original, original]);
+    vm.runInContext('enterFullScreenViewer(0); nextSlideshowMedia()', app.context);
+    assert.match(app.get('gallery-image').src, /c\.jpg$/);
+    vm.runInContext('renderGridView()', app.context);
+
+    originalStatus = 200;
+    await vm.runInContext('loadGallery()', app.context);
+    assert.deepEqual(names(), ['a.jpg', 'c.jpg'], 'a background scan still respects the deletion');
+    await app.get('btn-refresh-grid').listeners.click();
+    assert.deepEqual(names(), ['a.jpg', 'b.mp4', 'c.jpg']);
+    assert.deepEqual(tileNames(), ['Open a.jpg', 'Open b.mp4, duration 42 seconds', 'Open c.jpg']);
+    assert.deepEqual(heads, [original, original, original], 'only the previously confirmed original is checked');
+
+    originalStatus = 410;
+    await app.get('thumbnail-grid').querySelectorAll('.media-tile')[1].listeners.click();
+    assert.deepEqual(names(), ['a.jpg', 'c.jpg']);
+    await app.get('btn-refresh-grid').listeners.click();
+    assert.deepEqual(names(), ['a.jpg', 'c.jpg'], 'tile removal uses the same stale-listing suppression');
+    assert.ok(heads.every(path => path === original));
+});
+
 test('large grids render incrementally and keep a bounded media-tile DOM window', async () => {
     const app = await boot();
     app.context.largeFiles = Array.from({ length: 15633 }, (_, index) =>
@@ -3901,7 +4091,7 @@ test('video errors distinguish network, decoding, and blocked autoplay', async (
     vm.runInContext("mediaFiles = ['https://example.test/clip.mp4']; enterFullScreenViewer(0)", app.context);
     const video = app.get('gallery-video');
     video.error = { code: 2 };
-    video.onerror();
+    await video.onerror();
     assert.match(app.get('video-error-text').textContent, /network/);
     app.get('btn-retry-media-error').listeners.click();
     video.error = { code: 3 };
