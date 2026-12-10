@@ -3394,14 +3394,182 @@ test('shuffle navigation replays browser-style history before choosing another r
         nextMedia();
         nextMedia();
     `, app.context);
-    assert.equal(vm.runInContext('mediaFiles[currentIndex]', app.context), 'c.jpg');
+    const before = JSON.parse(vm.runInContext('JSON.stringify(shuffleHistory)', app.context));
+    assert.equal(new Set(before).size, 3);
     vm.runInContext('prevMedia()', app.context);
-    assert.equal(vm.runInContext('mediaFiles[currentIndex]', app.context), 'b.jpg');
+    assert.equal(vm.runInContext('mediaFiles[currentIndex]', app.context), before[1]);
     vm.runInContext('nextMedia()', app.context);
-    assert.equal(vm.runInContext('mediaFiles[currentIndex]', app.context), 'c.jpg');
-    assert.deepEqual(JSON.parse(vm.runInContext('JSON.stringify(shuffleHistory)', app.context)), ['a.jpg', 'b.jpg', 'c.jpg']);
+    assert.equal(vm.runInContext('mediaFiles[currentIndex]', app.context), before[2]);
+    assert.deepEqual(JSON.parse(vm.runInContext('JSON.stringify(shuffleHistory)', app.context)), before);
     vm.runInContext('nextMedia()', app.context);
-    assert.equal(vm.runInContext('mediaFiles[currentIndex]', app.context), 'd.jpg');
+    assert.ok(!before.includes(vm.runInContext('mediaFiles[currentIndex]', app.context)));
+});
+
+test('shuffle visits two full rounds of more than 100 URLs while history stays capped', async () => {
+    const app = await boot({ search: '?autoplay=1', mediaEntries: Array.from({ length: 137 }, (_, index) => `${index}.jpg`) });
+    vm.runInContext('Math.random = () => 0', app.context);
+    app.get('btn-shuffle').listeners.click();
+    const files = app.state().mediaFiles;
+    const current = () => vm.runInContext('mediaFiles[currentIndex]', app.context);
+    const shown = [current()];
+    for (let i = 1; i < files.length * 2; i++) {
+        if (i % 2) app.get('nav-right').listeners.click();
+        else vm.runInContext('nextSlideshowMedia()', app.context);
+        shown.push(current());
+        assert.equal(vm.runInContext('shuffleHistory.length', app.context), Math.min(i + 1, 100));
+    }
+    assert.deepEqual(new Set(shown.slice(0, files.length)), new Set(files));
+    assert.deepEqual(new Set(shown.slice(files.length)), new Set(files));
+    assert.notEqual(shown[files.length - 1], shown[files.length]);
+});
+
+test('shuffle handles empty, one-item, and two-item galleries', async () => {
+    for (const count of [0, 1, 2]) {
+        const app = await boot({ mediaEntries: ['a.jpg', 'b.jpg'].slice(0, count) });
+        vm.runInContext('Math.random = () => 0; enterFullScreenViewer(0)', app.context);
+        app.get('btn-shuffle').listeners.click();
+        const shown = [];
+        for (let step = 0; step < 4; step++) {
+            app.get('nav-right').listeners.click();
+            shown.push(vm.runInContext('mediaFiles[currentIndex]?.split("/").pop()', app.context));
+        }
+        if (count === 2) assert.deepEqual(shown, ['b.jpg', 'a.jpg', 'b.jpg', 'a.jpg']);
+        else assert.deepEqual(shown, Array(4).fill(count === 1 ? 'a.jpg' : undefined));
+    }
+});
+
+test('replaying history across a shuffle round boundary does not consume a pick', async () => {
+    const app = await boot({ mediaEntries: ['a.jpg', 'b.jpg', 'c.jpg'] });
+    vm.runInContext('Math.random = () => 0; enterFullScreenViewer(0)', app.context);
+    app.get('btn-shuffle').listeners.click();
+    const current = () => vm.runInContext('mediaFiles[currentIndex]', app.context);
+    const next = () => app.get('nav-right').listeners.click();
+    const previous = () => app.get('nav-left').listeners.click();
+    next();
+    next();
+    const lastOfFirstRound = current();
+    next();
+    const firstOfSecondRound = current();
+    previous();
+    assert.equal(current(), lastOfFirstRound);
+    next();
+    assert.equal(current(), firstOfSecondRound);
+    const secondRound = [current()];
+    next(); secondRound.push(current());
+    next(); secondRound.push(current());
+    assert.deepEqual(new Set(secondRound), new Set(app.state().mediaFiles));
+});
+
+test('changing album or view or toggling Shuffle starts a new round', async () => {
+    const app = await boot();
+    const base = 'https://example.test/frame/photos/';
+    app.context.scanDirectory = async folder => folder === 'Child'
+        ? { filePaths: [`${base}Child/a.jpg`, `${base}Child/b.jpg`, `${base}Child/c.jpg`], folderNames: [] }
+        : { filePaths: [`${base}a.jpg`, `${base}b.jpg`, `${base}c.jpg`], folderNames: ['Child'] };
+    await vm.runInContext('Math.random = () => 0; loadGallery()', app.context);
+    const enter = () => vm.runInContext('enterFullScreenViewer(0)', app.context);
+    const seen = () => Array.from(vm.runInContext('shuffleRound.seen', app.context));
+    const shuffle = () => app.get('btn-shuffle').listeners.click();
+    const next = () => app.get('nav-right').listeners.click();
+    enter(); shuffle(); next();
+    assert.equal(seen().length, 2);
+    shuffle(); shuffle();
+    assert.deepEqual(seen(), [vm.runInContext('mediaFiles[currentIndex]', app.context)]);
+    next();
+    vm.runInContext('renderGridView()', app.context);
+    await app.get('btn-view-mode').listeners.click();
+    enter();
+    assert.equal(app.state().mediaFiles.length, 6);
+    assert.deepEqual(seen(), [app.state().mediaFiles[0]]);
+    next();
+    await vm.runInContext("navigateToFolder('Child')", app.context);
+    enter();
+    assert.equal(app.state().mediaFiles.length, 3);
+    assert.deepEqual(seen(), [`${base}Child/a.jpg`]);
+});
+
+test('shuffle refresh keeps seen URLs, forgets deleted history, and adds new files to the current round', async () => {
+    const entries = ['a.jpg', 'b.jpg', 'c.jpg', 'd.jpg'];
+    const app = await boot({ mediaEntries: entries });
+    vm.runInContext('Math.random = () => 0; enterFullScreenViewer(0)', app.context);
+    app.get('btn-shuffle').listeners.click();
+    const current = () => vm.runInContext('mediaFiles[currentIndex]?.split("/").pop()', app.context);
+    const seen = [current()];
+    for (let i = 0; i < 2; i++) {
+        app.get('nav-right').listeners.click();
+        seen.push(current());
+    }
+    const unplayed = entries.find(name => !seen.includes(name));
+    entries.splice(entries.indexOf(seen[1]), 1, 'e.jpg');
+    await app.get('btn-refresh-grid').listeners.click();
+    assert.equal(current(), seen[2]);
+    assert.deepEqual(Array.from(vm.runInContext('shuffleHistory', app.context), url => url.split('/').pop()), [seen[0], seen[2]]);
+    assert.ok(!Array.from(vm.runInContext('shuffleRound.seen', app.context)).some(url => url.endsWith(`/${seen[1]}`)));
+
+    await app.get('btn-sort').listeners.click();
+    app.get('nav-left').listeners.click();
+    assert.equal(current(), seen[0]);
+    app.get('nav-right').listeners.click();
+    assert.equal(current(), seen[2]);
+    const nextTwo = [];
+    for (let i = 0; i < 2; i++) {
+        app.get('nav-right').listeners.click();
+        nextTwo.push(current());
+    }
+    assert.deepEqual(new Set(nextTwo), new Set([unplayed, 'e.jpg']));
+});
+
+test('Auto Refresh replaces a removed shuffle item with an unseen photo and keeps earlier history', async () => {
+    const entries = ['a.jpg', 'b.jpg', 'c.jpg', 'd.jpg'];
+    const app = await boot({ search: '?autoplay=1', mediaEntries: entries, trackIntervals: true });
+    vm.runInContext('Math.random = () => 0', app.context);
+    app.get('btn-shuffle').listeners.click();
+    const current = () => vm.runInContext('mediaFiles[currentIndex].split("/").pop()', app.context);
+    const history = () => Array.from(vm.runInContext('shuffleHistory', app.context), url => url.split('/').pop());
+    vm.runInContext('nextSlideshowMedia(); nextSlideshowMedia()', app.context);
+    assert.deepEqual(history(), ['a.jpg', 'd.jpg', 'c.jpg']);
+
+    entries.splice(entries.indexOf('c.jpg'), 1);
+    app.intervals.get(vm.runInContext('autoRefreshTimer', app.context)).fn();
+    await new Promise(setImmediate);
+
+    assert.equal(current(), 'b.jpg');
+    assert.deepEqual(history(), ['a.jpg', 'd.jpg', 'b.jpg']);
+    assert.equal(app.state().slideshowPlaying, true);
+    app.get('nav-left').listeners.click();
+    assert.equal(current(), 'd.jpg');
+    app.get('nav-right').listeners.click();
+    assert.equal(current(), 'b.jpg');
+});
+
+test('Auto Refresh keeps forward shuffle history when the replayed photo disappears', async () => {
+    const entries = ['a.jpg', 'b.jpg', 'c.jpg', 'd.jpg'];
+    const app = await boot({ mediaEntries: entries, trackIntervals: true });
+    vm.runInContext('Math.random = () => 0; enterFullScreenViewer(0)', app.context);
+    app.get('btn-shuffle').listeners.click();
+    const current = () => vm.runInContext('mediaFiles[currentIndex].split("/").pop()', app.context);
+    const next = () => app.get('nav-right').listeners.click();
+    const previous = () => app.get('nav-left').listeners.click();
+    // The next round begins at A. Rewind past its boundary to C in the prior round.
+    for (let step = 0; step < 4; step++) next();
+    previous(); previous();
+    assert.equal(current(), 'c.jpg');
+
+    entries.splice(entries.indexOf('c.jpg'), 1, 'e.jpg');
+    app.intervals.get(vm.runInContext('autoRefreshTimer', app.context)).fn();
+    await new Promise(setImmediate);
+
+    assert.equal(current(), 'b.jpg', 'replay resumes at the next surviving history entry');
+    assert.deepEqual(Array.from(vm.runInContext('shuffleRound.seen', app.context), url => url.split('/').pop()), ['a.jpg']);
+    previous();
+    assert.equal(current(), 'd.jpg');
+    next();
+    assert.equal(current(), 'b.jpg');
+    next();
+    assert.equal(current(), 'a.jpg');
+    const fresh = new Set();
+    for (let step = 0; step < 3; step++) { next(); fresh.add(current()); }
+    assert.deepEqual(fresh, new Set(['b.jpg', 'd.jpg', 'e.jpg']));
 });
 
 test('shuffle history caps at 100, tolerates small libraries, and removes stale paths', async () => {
@@ -3419,7 +3587,8 @@ test('shuffle history caps at 100, tolerates small libraries, and removes stale 
     vm.runInContext(`
         mediaFiles = ['a.jpg', 'b.jpg'];
         currentIndex = 0;
-        resetShuffleHistory();
+        setShuffleEnabled(false);
+        setShuffleEnabled(true);
         nextMedia();
         nextMedia();
     `, app.context);
@@ -3838,6 +4007,49 @@ test('deletion preserves the forward and back entries of an active shuffle histo
     app.get('nav-right').listeners.click();
     await flushAlbumCover();
     assert.match(app.get('gallery-image').src, /c\.jpg$/);
+});
+
+test('confirmed deletion after Auto Refresh prunes repeated shuffle history before picking a successor', async () => {
+    const entries = ['A.mp4', 'B.jpg'];
+    const app = await boot({ search: '?autoplay=1', mediaEntries: entries, trackIntervals: true });
+    const video = app.get('gallery-video');
+    const current = () => vm.runInContext('mediaFiles[currentIndex].split("/").pop()', app.context);
+    const history = () => Array.from(vm.runInContext('shuffleHistory', app.context), url => url.split('/').pop());
+    const next = () => app.get('nav-right').listeners.click();
+    const previous = () => app.get('nav-left').listeners.click();
+    vm.runInContext('Math.random = () => 0', app.context);
+    app.get('btn-shuffle').listeners.click();
+    assert.equal(current(), 'A.mp4');
+    video.onended();
+    assert.equal(current(), 'B.jpg');
+    next();
+    assert.equal(current(), 'A.mp4');
+    previous(); previous();
+    assert.equal(vm.runInContext('shuffleHistoryIndex', app.context), 0);
+
+    entries.splice(1, 1, 'C.jpg', 'D.jpg');
+    app.intervals.get(vm.runInContext('autoRefreshTimer', app.context)).fn();
+    await new Promise(setImmediate);
+    assert.deepEqual(history(), ['A.mp4', 'A.mp4']);
+
+    const requests = [];
+    app.context.fetch = async (url, { method }) => { requests.push([url, method]); return { ok: false, status: 404 }; };
+    video.error = { code: 2 };
+    await video.onerror();
+    assert.deepEqual(requests, [['https://example.test/frame/photos/A.mp4', 'HEAD']]);
+    const afterDeletion = [current()];
+    next();
+    afterDeletion.push(current());
+    assert.deepEqual(afterDeletion, ['C.jpg', 'D.jpg']);
+    assert.deepEqual(history(), ['C.jpg', 'D.jpg']);
+    assert.equal(app.state().slideshowPlaying, true);
+
+    previous();
+    assert.equal(current(), 'C.jpg');
+    next();
+    assert.equal(current(), 'D.jpg');
+    next();
+    assert.equal(current(), 'C.jpg');
 });
 
 test('stale manifest refresh cannot reinsert a removed original until an explicit Refresh verifies restoration', async () => {

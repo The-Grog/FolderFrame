@@ -476,6 +476,7 @@ let shuffleEnabled = false, autoRefreshEnabled = true, tvModeEnabled = false;
 const SHUFFLE_HISTORY_LIMIT = 100;
 let shuffleHistory = [];
 let shuffleHistoryIndex = -1;
+let shuffleRound = null;
 let galleryViewMode = 'folders'; // 'folders' or 'all'
 let sortMode = 'filename';
 let folderSortMode = 'filename';
@@ -2151,11 +2152,18 @@ function isMissingFolderError(error) {
     return error?.name === 'HTTPError' && isGoneStatus(error.status);
 }
 
-function replaceMediaFiles(files, viewed = mediaFiles[currentIndex]) {
-    mediaFiles = files;
+function replaceMediaFiles(files, viewed = mediaFiles[currentIndex], { advanceShuffle = false } = {}) {
     const retainedIndex = files.indexOf(viewed);
-    currentIndex = retainedIndex >= 0 ? retainedIndex : Math.min(currentIndex, Math.max(0, files.length - 1));
-    reconcileShuffleHistory();
+    const replaceShuffled = advanceShuffle && viewed && retainedIndex < 0 && files.length > 0;
+    if (replaceShuffled) ensureShuffleHistory();
+    mediaFiles = files;
+    if (replaceShuffled) {
+        reconcileShuffleHistory({ keepHistoryPosition: true });
+        currentIndex = shuffleRound.indices.get(advanceShuffleHistory(viewed));
+    } else {
+        currentIndex = retainedIndex >= 0 ? retainedIndex : Math.min(currentIndex, Math.max(0, files.length - 1));
+        reconcileShuffleHistory();
+    }
     return retainedIndex >= 0;
 }
 
@@ -2179,10 +2187,10 @@ function removeConfirmedMedia(file, { advance = false } = {}) {
     if (!deleted) confirmedDeletions.set(activeSource, deleted = new Set());
     deleted.add(file);
 
-    // Choose the successor while shuffle still knows which history entry was current.
-    const successor = advance && mediaFiles.length > 1
-        ? (shuffleEnabled ? nextShuffledFile() : mediaFiles[(index + 1) % mediaFiles.length]) : null;
     const remaining = excludeConfirmedDeletions(mediaFiles);
+    const advanceShuffle = advance && shuffleEnabled;
+    const viewed = advance && !advanceShuffle && remaining.length
+        ? mediaFiles[(index + 1) % mediaFiles.length] : mediaFiles[currentIndex];
     if (fileDateMissingCount && index >= mediaFiles.length - fileDateMissingCount) {
         fileDateMissingCount--;
         updateFileSortButton();
@@ -2193,10 +2201,10 @@ function removeConfirmedMedia(file, { advance = false } = {}) {
     removeCacheEntry(file);
     loadedGallery?.metadata?.delete(file);
     if (loadedGallery) loadedGallery.files = excludeConfirmedDeletions(loadedGallery.files);
-    replaceMediaFiles(remaining, successor ?? mediaFiles[currentIndex]);
+    replaceMediaFiles(remaining, viewed, { advanceShuffle });
     setScanStatus(`Removed unavailable file: ${decodeURIComponent(file.split('/').pop())}`, true);
 
-    if (successor) {
+    if (advance && remaining.length) {
         showMedia(currentIndex, { automaticPlayback: true });
     } else {
         if (!remaining.length) stopSlideshow();
@@ -2271,7 +2279,9 @@ async function loadGallery({ preserveView = true, forceCacheClear = false, silen
         if (!current()) return;
         // Publish a bounded first batch as soon as the current directory is known.
         // Recursive discovery and final sorting continue below; viewer refreshes stay atomic.
-        const progressive = mode === 'all' && isGridViewActive && !silent;
+        // A same-gallery refresh keeps the full listing until it can reconcile
+        // the round. A partial preview would make already seen URLs look deleted.
+        const progressive = mode === 'all' && isGridViewActive && !silent && !(previous && shuffleRound?.seen.size);
         if (progressive) {
             fileDateMissingCount = null;
             updateFileSortButton();
@@ -2359,7 +2369,8 @@ async function loadGallery({ preserveView = true, forceCacheClear = false, silen
         const wasGrid = isGridViewActive;
         const changed = JSON.stringify(sortedFiles) !== JSON.stringify(mediaFiles) ||
             JSON.stringify(sortedFolders) !== JSON.stringify(subfolders);
-        const retained = replaceMediaFiles(sortedFiles);
+        const advanceShuffle = preserveView && !wasGrid && shuffleEnabled;
+        const retained = replaceMediaFiles(sortedFiles, mediaFiles[currentIndex], { advanceShuffle });
         subfolders = sortedFolders;
         galleryFolderDates = listing.folderDates ?? null;
         loadedGallery = { source: activeSource, folder, mode, files: mediaFiles, metadata: manifestMetadata };
@@ -2381,7 +2392,9 @@ async function loadGallery({ preserveView = true, forceCacheClear = false, silen
         if (!preserveView || (wasGrid && (changed || forceCacheClear)) || !mediaFiles.length) {
             renderGridView();
         } else if (!wasGrid && !retained) {
-            enterFullScreenViewer(currentIndex, { automaticPlayback: slideshowPlaying });
+            const playback = { automaticPlayback: slideshowPlaying };
+            if (advanceShuffle) showMedia(currentIndex, playback);
+            else enterFullScreenViewer(currentIndex, playback);
         } else if (!wasGrid) {
             mediaIndex.textContent = `${currentIndex + 1} / ${mediaFiles.length}`;
         }
@@ -3525,7 +3538,10 @@ function enterFullScreenViewer(index, { automaticPlayback = false } = {}) {
     progressContainer.style.display = 'block';
     helpHint.style.display = 'block';
     showMedia(index, { automaticPlayback });
-    if (openingViewer && shuffleEnabled) resetShuffleHistory();
+    if (shuffleEnabled) {
+        ensureShuffleHistory();
+        markShuffleSeen(mediaFiles[currentIndex]);
+    }
     if (openingViewer) showUI();
 }
 
@@ -3856,23 +3872,44 @@ function resetShuffleHistory() {
     shuffleHistoryIndex = current ? 0 : -1;
 }
 
-function reconcileShuffleHistory() {
+function reconcileShuffleHistory({ keepHistoryPosition = false } = {}) {
     if (!shuffleEnabled || !mediaFiles.length) {
         clearShuffleHistory();
+        shuffleRound = null;
         return;
     }
+    if (!shuffleRound || shuffleRound.source !== activeSource || shuffleRound.folder !== currentFolder ||
+        shuffleRound.view !== galleryViewMode) {
+        if (shuffleRound) clearShuffleHistory();
+        shuffleRound = { source: activeSource, folder: currentFolder, view: galleryViewMode,
+            listing: null, started: false, seen: new Set(), remaining: [], indices: new Map() };
+    }
+    const round = shuffleRound;
+    if (round.listing === mediaFiles) return;
+    round.listing = mediaFiles;
+    round.indices.clear();
+    for (let index = 0; index < mediaFiles.length; index++) round.indices.set(mediaFiles[index], index);
+    for (const file of round.seen) if (!round.indices.has(file)) round.seen.delete(file);
+    round.remaining = [];
+    for (const file of round.indices.keys()) if (!round.seen.has(file)) round.remaining.push(file);
+
     const current = mediaFiles[currentIndex];
-    const available = new Set(mediaFiles);
     const previousHistory = shuffleHistory;
     const previousIndex = shuffleHistoryIndex;
     let retainedIndex = -1;
-    shuffleHistory = previousHistory.filter((file, index) => {
-        if (!available.has(file)) return false;
-        if (index === previousIndex) retainedIndex = index - previousHistory.slice(0, index).filter(entry => !available.has(entry)).length;
-        return true;
+    let predecessorIndex = -1;
+    shuffleHistory = [];
+    previousHistory.forEach((file, index) => {
+        if (!round.indices.has(file)) return;
+        if (index < previousIndex) predecessorIndex = shuffleHistory.length;
+        if (index === previousIndex) retainedIndex = shuffleHistory.length;
+        shuffleHistory.push(file);
     });
     if (retainedIndex >= 0) {
         shuffleHistoryIndex = retainedIndex;
+    } else if (keepHistoryPosition) {
+        // Next replays the first surviving entry after the removed photo.
+        shuffleHistoryIndex = predecessorIndex;
     } else if (current && shuffleHistory.includes(current)) {
         shuffleHistoryIndex = shuffleHistory.lastIndexOf(current);
     } else {
@@ -3882,25 +3919,64 @@ function reconcileShuffleHistory() {
 
 function ensureShuffleHistory() {
     reconcileShuffleHistory();
-    if (shuffleHistory[shuffleHistoryIndex] !== mediaFiles[currentIndex]) resetShuffleHistory();
+    const current = mediaFiles[currentIndex];
+    if (shuffleHistory[shuffleHistoryIndex] !== current) {
+        resetShuffleHistory();
+        markShuffleSeen(current);
+    } else if (shuffleRound && !shuffleRound.started) markShuffleSeen(current);
+}
+
+function takeShufflePick(round, index) {
+    const file = round.remaining[index];
+    round.remaining[index] = round.remaining.at(-1);
+    round.remaining.pop();
+    round.started = true;
+    round.seen.add(file);
+    return file;
+}
+
+function markShuffleSeen(file) {
+    if (!shuffleRound || shuffleRound.seen.has(file)) return;
+    const index = shuffleRound.remaining.indexOf(file);
+    if (index >= 0) takeShufflePick(shuffleRound, index);
 }
 
 function showShuffleHistoryEntry(options) {
     const file = shuffleHistory[shuffleHistoryIndex];
-    const index = mediaFiles.indexOf(file);
-    if (index >= 0) showMedia(index, options);
+    const index = shuffleRound?.indices.get(file);
+    if (index !== undefined) showMedia(index, options);
 }
 
 function nextShuffledFile() {
     ensureShuffleHistory();
+    return advanceShuffleHistory(mediaFiles[currentIndex]);
+}
+
+function advanceShuffleHistory(previousFile) {
     if (shuffleHistoryIndex < shuffleHistory.length - 1) {
         return shuffleHistory[++shuffleHistoryIndex];
     }
-    const seen = new Set(shuffleHistory);
-    let candidates = mediaFiles.filter(file => file !== mediaFiles[currentIndex] && !seen.has(file));
-    if (!candidates.length) candidates = mediaFiles.filter(file => file !== mediaFiles[currentIndex]);
-    const next = candidates[Math.floor(Math.random() * candidates.length)];
-    if (!next) return;
+    const round = shuffleRound;
+    if (!round) return;
+    const startingRound = round.remaining.length === 0;
+    if (startingRound) {
+        round.seen.clear();
+        round.remaining = [...round.indices.keys()];
+    }
+    const lastIndex = round.remaining.length - 1;
+    let eligibleCount = round.remaining.length;
+    // Put the previous round's final URL last when drawing the first new pick.
+    // It stays eligible for every subsequent draw in this round.
+    if (startingRound && lastIndex > 0) {
+        const previous = round.remaining.indexOf(previousFile);
+        if (previous >= 0) {
+            round.remaining[previous] = round.remaining[lastIndex];
+            round.remaining[lastIndex] = previousFile;
+            eligibleCount--;
+        }
+    }
+    const index = Math.floor(Math.random() * eligibleCount);
+    const next = takeShufflePick(round, index);
     shuffleHistory.push(next);
     if (shuffleHistory.length > SHUFFLE_HISTORY_LIMIT) shuffleHistory.shift();
     shuffleHistoryIndex = shuffleHistory.length - 1;
@@ -3925,8 +4001,11 @@ function nextSlideshowMedia() { nextMedia({ automaticPlayback: true }); }
 function setShuffleEnabled(enabled) {
     const changed = shuffleEnabled !== enabled;
     shuffleEnabled = enabled;
-    if (!enabled) clearShuffleHistory();
-    else if (changed) resetShuffleHistory();
+    if (changed) {
+        clearShuffleHistory();
+        shuffleRound = null;
+        if (enabled && !isGridViewActive) ensureShuffleHistory();
+    }
 }
 
 function toggleShuffle() {

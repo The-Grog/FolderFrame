@@ -904,7 +904,7 @@ successful scan.
 
 -   Click Shuffle to toggle randomized slideshow progression.
 -   Press S while in the full viewer to toggle Shuffle.
--   While Shuffle is on, Previous walks back through a rolling 100-item history. Next replays that history before choosing another random item.
+-   Shuffle visits every file in the current gallery before repeating. Previous walks back through a rolling 100-item history, and Next replays that history before drawing another unseen file.
 -   Manual Previous/Next navigation remains available.
 
 ### Loading feedback
