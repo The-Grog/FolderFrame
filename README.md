@@ -154,8 +154,10 @@ verification, especially video playback, fullscreen, and embedded operation.
 - Full/TV Mode can request fullscreen, but availability depends on the browser,
   device, user interaction, and iframe permissions. If fullscreen is unavailable,
   the gallery can still run inside the page.
-- Video playback depends on codecs and autoplay policy. Sound may require a tap;
-  controls-free embeds mute videos. HEIC conversion can be slow on phones.
+- Video playback depends on codecs and autoplay policy. If a browser blocks
+  sound during automatic slideshow or TV playback, FolderFrame retries that
+  video once muted. The next video uses the viewer's mute choice again.
+  Controls-free embeds mute videos. HEIC conversion can be slow on phones.
 - This is an online gallery, not an offline app. Keep the page visible for
   unattended slideshows; background or locked-device playback is not guaranteed.
 - Private browsing or embedded storage restrictions may prevent preferences

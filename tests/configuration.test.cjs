@@ -2805,6 +2805,115 @@ test('unavailable originals and services, network errors, and autoplay denial do
     }
 });
 
+test('unattended startup retries blocked sound once and advances with sound on the next video', async () => {
+    for (const search of ['?autoplay=1', '?tv=1&shuffle=0']) {
+        const plays = [];
+        const app = await boot({ search, mediaEntries: ['1.mp4', '2.mp4'], videoPlay() {
+            plays.push(this.muted);
+            return plays.length === 1 ? Promise.reject({ name: 'NotAllowedError' }) : Promise.resolve();
+        } });
+        await new Promise(setImmediate);
+        const video = app.get('gallery-video');
+        assert.deepEqual(plays, [false, true]);
+        assert.equal(video.muted, true);
+        assert.notEqual(app.get('video-error-overlay').style.display, 'flex');
+        assert.equal(app.state().slideshowPlaying, true);
+        video.onended();
+        assert.match(video.src, /2\.mp4$/);
+        assert.deepEqual(plays, [false, true, false]);
+    }
+});
+
+test('a rejected muted retry uses the playback error path without requesting a transcode', async () => {
+    const plays = [];
+    const app = await boot({ search: '?autoplay=1', mediaEntries: ['1.mp4'], videoPlay() {
+        plays.push(this.muted);
+        return Promise.reject({ name: 'NotAllowedError' });
+    } });
+    await new Promise(setImmediate);
+    assert.deepEqual(plays, [false, true]);
+    assert.match(app.get('video-error-text').textContent, /blocked/);
+    assert.equal(app.get('video-error-overlay').style.display, 'flex');
+    assert.ok(!app.requests.some(url => url.includes('folderframe-api')));
+    assert.equal(app.get('gallery-video').muted, false, 'the failed attempt releases the temporary mute');
+    app.get('btn-retry-media-error').listeners.click();
+    await new Promise(setImmediate);
+    assert.deepEqual(plays, [false, true, false], 'manual Retry stays a single attempt even while the slideshow is running');
+});
+
+test('manually opening or browsing videos does not retry muted', async () => {
+    const plays = [];
+    const app = await boot({ mediaEntries: ['1.mp4', '2.mp4'], videoPlay() {
+        plays.push(this.muted);
+        return plays.length === 1 ? Promise.resolve() : Promise.reject({ name: 'NotAllowedError' });
+    } });
+    vm.runInContext('enterFullScreenViewer(0)', app.context);
+    app.get('btn-play-pause').listeners.click();
+    app.get('nav-right').listeners.click();
+    await new Promise(setImmediate);
+    assert.deepEqual(plays, [false, false, false]);
+    assert.match(app.get('video-error-text').textContent, /blocked/);
+
+    const manual = [];
+    const paused = await boot({ mediaEntries: ['1.mp4'], videoPlay() {
+        manual.push(this.muted);
+        return Promise.reject({ name: 'NotAllowedError' });
+    } });
+    vm.runInContext('enterFullScreenViewer(0)', paused.context);
+    await new Promise(setImmediate);
+    assert.deepEqual(manual, [false]);
+    assert.equal(paused.get('video-error-overlay').style.display, 'flex');
+});
+
+test('explicit mute carries to the next video and blocked muted playback is attempted only once', async () => {
+    const plays = [];
+    const app = await boot({ search: '?autoplay=1', mediaEntries: ['1.mp4', '2.mp4'], videoPlay() {
+        plays.push(this.muted);
+        return plays.length === 1 ? Promise.resolve() : Promise.reject({ name: 'NotAllowedError' });
+    } });
+    const video = app.get('gallery-video');
+    video.muted = true;
+    video.listeners.volumechange();
+    video.onended();
+    await new Promise(setImmediate);
+    assert.deepEqual(plays, [false, true]);
+    assert.equal(video.muted, true);
+    assert.match(app.get('video-error-text').textContent, /blocked/);
+
+    const controlsFreePlays = [];
+    const controlsFree = await boot({ search: '?controls=0&autoplay=1', mediaEntries: ['1.mp4'], videoPlay() {
+        controlsFreePlays.push(this.muted);
+        return Promise.reject({ name: 'NotAllowedError' });
+    } });
+    await new Promise(setImmediate);
+    assert.deepEqual(controlsFreePlays, [true]);
+    assert.equal(controlsFree.get('gallery-video').muted, true);
+});
+
+test('late autoplay denial after navigation or pause cannot mute or interrupt the active video', async () => {
+    for (const action of ['next', 'pause', 'pause and resume', 'leave TV mode']) {
+        let rejectFirst;
+        const firstAttempt = new Promise((_, reject) => { rejectFirst = reject; });
+        const plays = [];
+        const app = await boot({ search: action === 'leave TV mode' ? '?tv=1' : '?autoplay=1',
+            mediaEntries: ['1.mp4', '2.mp4'], videoPlay() {
+                plays.push(this.muted);
+                return plays.length === 1 ? firstAttempt : Promise.resolve();
+            } });
+        if (action === 'next') app.get('nav-right').listeners.click();
+        else if (action === 'leave TV mode') app.documentListeners.fullscreenchange();
+        else {
+            app.get('btn-play-pause').listeners.click();
+            if (action === 'pause and resume') app.get('btn-play-pause').listeners.click();
+        }
+        rejectFirst({ name: 'NotAllowedError' });
+        await new Promise(setImmediate);
+        assert.deepEqual(plays, ['next', 'pause and resume'].includes(action) ? [false, false] : [false], action);
+        assert.equal(app.get('gallery-video').muted, false, action);
+        assert.notEqual(app.get('video-error-overlay').style.display, 'flex', action);
+    }
+});
+
 test('navigation cancels pending fallback and clears an active video request', async () => {
     const app = await boot();
     let release;
@@ -3923,7 +4032,8 @@ test('legacy video tiles retain browser previews and detached posters cannot sta
 });
 
 async function boot({ search = '', config = shipped, configFailure = false, storageBlocked = false,
-    empty = false, initialStorage = new Map(), fetchHandler = null, mobile = false, trackIntervals = false, aboutApi = null } = {}) {
+    empty = false, initialStorage = new Map(), fetchHandler = null, mobile = false, trackIntervals = false, aboutApi = null,
+    mediaEntries = ['photo.jpg'], videoPlay = null } = {}) {
     class Element {
         constructor() { this.style = {}; this.children = []; this.listeners = {}; this.dataset = {}; this.hidden = false; this._innerHTML = ''; this.classList = { add() {}, remove() {}, toggle() {} }; }
         addEventListener(name, fn) { this.listeners[name] = fn; }
@@ -3991,6 +4101,7 @@ async function boot({ search = '', config = shipped, configFailure = false, stor
     }
     const elements = new Map();
     const get = id => { if (!elements.has(id)) elements.set(id, new Element()); return elements.get(id); };
+    if (videoPlay) get('gallery-video').play = videoPlay;
     const listeners = {};
     const documentListeners = {};
     const intervals = new Map();
@@ -4025,7 +4136,7 @@ async function boot({ search = '', config = shipped, configFailure = false, stor
             if (fetchHandler) return fetchHandler(String(url), options);
             return { ok: true, url, text: async () => '' };
         },
-        DOMParser: class { parseFromString() { return { querySelectorAll: () => empty ? [] : [{ getAttribute: () => 'photo.jpg' }] }; } },
+        DOMParser: class { parseFromString() { return { querySelectorAll: () => empty ? [] : mediaEntries.map(href => ({ getAttribute: () => href })) }; } },
         setTimeout: () => 1, clearTimeout() {},
         setInterval: trackIntervals ? ((fn, delay) => { const id = ++nextIntervalId; intervals.set(id, { fn, delay }); return id; }) : (() => 1),
         clearInterval: trackIntervals ? (id => intervals.delete(id)) : (() => {}),

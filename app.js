@@ -44,6 +44,7 @@ function clearMediaSource(element) {
 
 function stopViewerSession() {
     if (!viewerSession) return;
+    rememberViewerVideoMute();
     viewerSession.controller.abort();
     clearTimeout(viewerSession.timer);
     viewerSession = null;
@@ -51,7 +52,18 @@ function stopViewerSession() {
     video.pause();
     video.onended = video.onerror = video.onpause = null;
     clearMediaSource(video);
+    video.muted = !controlsEnabled || userVideoMuted;
     btnCompatiblePlayback.hidden = true;
+}
+
+function rememberViewerVideoMute() {
+    if (!controlsEnabled || !viewerSession) return;
+    // The browser also fires volumechange for the app's temporary mute.
+    const expected = userVideoMuted || viewerSession.autoplayMuted;
+    if (video.muted !== expected) {
+        userVideoMuted = video.muted;
+        viewerSession.autoplayMuted = false;
+    }
 }
 function stopGridSession() {
     stopAlbumPreviews();
@@ -459,6 +471,8 @@ let zoom = 1.0, panX = 0, panY = 0, imageRotation = 0;
 let isDragging = false, startX = 0, startY = 0, startPanX = 0, startPanY = 0;
 let isPinching = false, initialDist = 0, initialZoom = 1.0, initialMidX = 0, initialMidY = 0, initialPanX = 0, initialPanY = 0;
 let slideshowPlaying = false, slideshowTimer = null, slideshowInterval = 5, slideProgress = 0;
+let slideshowPauseVersion = 0;
+let userVideoMuted = false;
 let slideshowAnimationFrame = null, slideshowStartedAt = 0;
 let uiVisible = true, idleTimer = null, imageMode = 'fit', isGridViewActive = true;
 let shuffleEnabled = false, autoRefreshEnabled = true, tvModeEnabled = false;
@@ -959,7 +973,7 @@ window.addEventListener('DOMContentLoaded', async () => {
     startWorkerStatusPolling({ reset: true });
 
     if (slideshowPlaying && mediaFiles.length > 0 && isGridViewActive) {
-        enterFullScreenViewer(currentIndex);
+        enterFullScreenViewer(currentIndex, { automaticPlayback: true });
     } else if (!mediaFiles.length) {
         stopSlideshow();
     }
@@ -2283,7 +2297,7 @@ async function loadGallery({ preserveView = true, forceCacheClear = false, silen
         if (!preserveView || (wasGrid && (changed || forceCacheClear)) || !mediaFiles.length) {
             renderGridView();
         } else if (!wasGrid && !retained) {
-            enterFullScreenViewer(currentIndex);
+            enterFullScreenViewer(currentIndex, { automaticPlayback: slideshowPlaying });
         } else if (!wasGrid) {
             mediaIndex.textContent = `${currentIndex + 1} / ${mediaFiles.length}`;
         }
@@ -2926,7 +2940,7 @@ function renderGridView() {
     setMediaLoading();
     if (!controlsEnabled) {
         gridViewContainer.style.display = 'none';
-        if (mediaFiles.length) enterFullScreenViewer(currentIndex);
+        if (mediaFiles.length) enterFullScreenViewer(currentIndex, { automaticPlayback: slideshowPlaying });
         else {
             mediaLoadId++;
             stopSlideshow();
@@ -3429,7 +3443,7 @@ function renderGridView() {
     savePreferences();
 }
 
-function enterFullScreenViewer(index) {
+function enterFullScreenViewer(index, { automaticPlayback = false } = {}) {
     if (!mediaFiles.length) return;
     const openingViewer = isGridViewActive;
     if (openingViewer) stopGridSession();
@@ -3445,12 +3459,12 @@ function enterFullScreenViewer(index) {
     navRight.style.display = 'flex';
     progressContainer.style.display = 'block';
     helpHint.style.display = 'block';
-    showMedia(index);
+    showMedia(index, { automaticPlayback });
     if (openingViewer && shuffleEnabled) resetShuffleHistory();
     if (openingViewer) showUI();
 }
 
-function showMedia(index, { preservePhotoInfo = false } = {}) {
+function showMedia(index, { preservePhotoInfo = false, automaticPlayback = false } = {}) {
     if (!mediaFiles.length) return;
     const keepPhotoInfoOpen = preservePhotoInfo && !photoInfoPanel.hidden;
     if (keepPhotoInfoOpen) {
@@ -3459,10 +3473,15 @@ function showMedia(index, { preservePhotoInfo = false } = {}) {
     } else closePhotoInfo({ resume: false });
     stopViewerSession();
     const session = { controller: new AbortController(), timer: null, progress: 0,
-        videoMode: 'original', videoFallbackAttempted: false, heicFallbackAttempted: false };
+        videoMode: 'original', videoFallbackAttempted: false, heicFallbackAttempted: false,
+        autoplayMuted: false, autoplayRetried: false };
     viewerSession = session;
     const loadId = ++mediaLoadId;
     const isCurrent = () => loadId === mediaLoadId && !isGridViewActive && !session.controller.signal.aborted;
+    // A later Play click cannot reauthorize an autoplay attempt made before Pause.
+    const pauseVersion = slideshowPauseVersion;
+    const tvModeAtLoad = tvModeEnabled;
+    const unattendedPlaybackActive = () => slideshowPlaying && slideshowPauseVersion === pauseVersion && tvModeEnabled === tvModeAtLoad;
     const clearWatchdog = () => { clearTimeout(session.timer); session.timer = null; };
     const watch = () => {
         if (session.timer) return;
@@ -3500,7 +3519,7 @@ function showMedia(index, { preservePhotoInfo = false } = {}) {
         loadPhotoInfo();
     }
 
-    const playVideoSource = (source, livePhoto = false, objectUrl = null) => {
+    const playVideoSource = (source, livePhoto = false, objectUrl = null, automatic = automaticPlayback) => {
         if (!isCurrent()) { if (objectUrl) URL.revokeObjectURL(objectUrl); return; }
         clearWatchdog();
         img.onload = null; img.onerror = null; img.src = ''; img.style.display = 'none';
@@ -3515,11 +3534,11 @@ function showMedia(index, { preservePhotoInfo = false } = {}) {
         video.src = source;
         video.style.display = 'block';
         video.controls = controlsEnabled && !tvModeEnabled;
-        video.muted = !controlsEnabled;
+        video.muted = !controlsEnabled || userVideoMuted || session.autoplayMuted;
         video.onwaiting = video.onstalled = () => { if (isCurrent() && !mediaFailed && !video.paused) { setMediaLoading('Buffering video…'); watch(); } };
         video.onpause = clearWatchdog;
         video.oncanplay = video.onplaying = () => { if (isCurrent() && !mediaFailed) { clearWatchdog(); setMediaLoading(); } };
-        const tryCompatiblePlayback = async () => {
+        const tryCompatiblePlayback = async ({ automaticFallback = automatic } = {}) => {
             if (!isCurrent() || session.videoMode !== 'original' || session.videoFallbackAttempted) return false;
             session.videoFallbackAttempted = true;
             session.videoFallbackPending = true;
@@ -3530,7 +3549,7 @@ function showMedia(index, { preservePhotoInfo = false } = {}) {
             if (!isCurrent() || !fallback) return false;
             session.videoMode = 'transcoded';
             setMediaLoading('Preparing compatible video…');
-            playVideoSource(fallback, livePhoto);
+            playVideoSource(fallback, livePhoto, null, automaticFallback);
             return true;
         };
         if (session.videoMode === 'original') {
@@ -3542,7 +3561,7 @@ function showMedia(index, { preservePhotoInfo = false } = {}) {
                 if (btnCompatiblePlayback.hidden || session.videoFallbackAttempted) return;
                 setViewerOptionsOpen(false);
                 btnViewerOptions.focus();
-                if (!await tryCompatiblePlayback() && isCurrent()) {
+                if (!await tryCompatiblePlayback({ automaticFallback: false }) && isCurrent()) {
                     showMediaError(livePhoto ? 'live-photo' : 'video', filepath);
                 }
             };
@@ -3555,12 +3574,24 @@ function showMedia(index, { preservePhotoInfo = false } = {}) {
             if (isCurrent()) showMediaError(livePhoto ? 'live-photo' : 'video', filepath, error);
         };
         const playbackMode = session.videoMode;
-        video.play().catch(err => {
+        const canHandlePlayResult = () => isCurrent() && session.videoMode === playbackMode &&
+            !session.videoFallbackPending && !mediaFailed && (!automatic || unattendedPlaybackActive());
+        const reportPlayFailure = err => {
             // Format errors are handled by MediaError, never inferred from a
             // rejected play() promise (which can simply be autoplay denial).
-            if (isCurrent() && session.videoMode === playbackMode && !session.videoFallbackPending &&
-                !mediaFailed && err.name !== 'AbortError' && err.name !== 'NotSupportedError' &&
+            if (canHandlePlayResult() && err.name !== 'AbortError' && err.name !== 'NotSupportedError' &&
                 (!session.videoFallbackAttempted || err.name === 'NotAllowedError')) showMediaError(livePhoto ? 'live-photo' : 'video', filepath, err);
+        };
+        const startedWithSound = !video.muted;
+        video.play().catch(err => {
+            if (automatic && err.name === 'NotAllowedError' && startedWithSound && !video.muted &&
+                !session.autoplayRetried && canHandlePlayResult()) {
+                session.autoplayRetried = true;
+                session.autoplayMuted = true;
+                video.muted = true;
+                return video.play().catch(reportPlayFailure);
+            }
+            reportPlayFailure(err);
         });
         video.onended = () => { if (isCurrent() && slideshowPlaying) nextSlideshowMedia(); };
         video.ontimeupdate = () => {
@@ -3770,18 +3801,18 @@ function ensureShuffleHistory() {
     if (shuffleHistory[shuffleHistoryIndex] !== mediaFiles[currentIndex]) resetShuffleHistory();
 }
 
-function showShuffleHistoryEntry({ preservePhotoInfo = false } = {}) {
+function showShuffleHistoryEntry(options) {
     const file = shuffleHistory[shuffleHistoryIndex];
     const index = mediaFiles.indexOf(file);
-    if (index >= 0) showMedia(index, { preservePhotoInfo });
+    if (index >= 0) showMedia(index, options);
 }
 
-function nextMedia({ preservePhotoInfo = false } = {}) {
-    if (!shuffleEnabled || mediaFiles.length <= 1) return showMedia(currentIndex + 1, { preservePhotoInfo });
+function nextMedia(options) {
+    if (!shuffleEnabled || mediaFiles.length <= 1) return showMedia(currentIndex + 1, options);
     ensureShuffleHistory();
     if (shuffleHistoryIndex < shuffleHistory.length - 1) {
         shuffleHistoryIndex++;
-        showShuffleHistoryEntry({ preservePhotoInfo });
+        showShuffleHistoryEntry(options);
         return;
     }
     const seen = new Set(shuffleHistory);
@@ -3792,7 +3823,7 @@ function nextMedia({ preservePhotoInfo = false } = {}) {
     shuffleHistory.push(next);
     if (shuffleHistory.length > SHUFFLE_HISTORY_LIMIT) shuffleHistory.shift();
     shuffleHistoryIndex = shuffleHistory.length - 1;
-    showShuffleHistoryEntry({ preservePhotoInfo });
+    showShuffleHistoryEntry(options);
 }
 
 function prevMedia({ preservePhotoInfo = false } = {}) {
@@ -3803,7 +3834,7 @@ function prevMedia({ preservePhotoInfo = false } = {}) {
     showShuffleHistoryEntry({ preservePhotoInfo });
 }
 
-function nextSlideshowMedia() { nextMedia(); }
+function nextSlideshowMedia() { nextMedia({ automaticPlayback: true }); }
 
 function setShuffleEnabled(enabled) {
     const changed = shuffleEnabled !== enabled;
@@ -3889,6 +3920,7 @@ function handleWheel(e) {
 }
 
 function setupEventListeners() {
+    video.addEventListener('volumechange', rememberViewerVideoMute);
     let aboutPlayback = null;
     window.FolderFrameAbout?.init({
         onOpen() {
@@ -4337,8 +4369,15 @@ function setSlideshowPlaying(value) {
 }
 function stopSlideshow(updateButton = true) {
     slideshowPlaying = false;
+    slideshowPauseVersion++;
     cancelSlideshowTimer();
-    if (!isPhotoActive()) video.pause();
+    if (!isPhotoActive()) {
+        video.pause();
+        if (viewerSession) {
+            clearTimeout(viewerSession.timer);
+            viewerSession.timer = null;
+        }
+    }
     progressBar.style.width = '0%';
     if (updateButton) syncPlayButton();
 }
