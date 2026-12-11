@@ -2092,6 +2092,392 @@ test('manifest video durations validate, format, render accessibly, refresh in p
     assert.equal(vm.runInContext('persistentVideoDurations.size', app.context), 0, 'manifest/source reset clears stale durations');
 });
 
+test('media filters default off, validate their types, and are scoped to each source', () => {
+    const [family, archive] = normalize({ sources: [
+        { id: 'family', label: 'Family', path: 'family/', hideLivePhotoCompanions: true, minVideoDurationSeconds: 5.25 },
+        { id: 'archive', label: 'Archive', path: 'archive/' }
+    ] }).sources;
+    assert.equal(family.hideLivePhotoCompanions, true);
+    assert.equal(family.minVideoDurationSeconds, 5.25);
+    assert.equal(archive.hideLivePhotoCompanions, false);
+    assert.equal(archive.minVideoDurationSeconds, 0);
+    assert.equal(normalize(shipped).sources[0].hideLivePhotoCompanions, false);
+    assert.equal(normalize(shipped).sources[0].minVideoDurationSeconds, 0);
+    for (const value of [null, 'true', 1]) {
+        assert.throws(() => normalize(normalizeConfigCopy({ hideLivePhotoCompanions: value })), /hideLivePhotoCompanions/);
+    }
+    for (const value of [null, '5', true, -1, Infinity, NaN]) {
+        assert.throws(() => normalize(normalizeConfigCopy({ minVideoDurationSeconds: value })), /minVideoDurationSeconds/);
+    }
+});
+
+test('manifest discovery applies the two media filters independently and together', async () => {
+    const root = { path: '', folders: ['Child'], files: [
+        { path: 'Fête.01.HeIc' }, { path: 'FÊTE.01.MoV', duration: 6 },
+        { path: 'Live.HeIf' }, { path: 'live.MOV' },
+        { path: 'IMG_E1234.HEIC' }, { path: 'IMG_1234.MOV' },
+        { path: 'Across.HEIF' }, { path: 'Standalone.mov' },
+        { path: 'below.mkv', duration: 5.24 }, { path: 'equal.mp4', duration: 5.25 },
+        { path: 'above.webm', duration: 5.26 }, { path: 'unknown.m4v' },
+        { path: 'invalid.avi', duration: '4' }, { path: 'zero.mpg', duration: 0 },
+        { path: 'negative.wmv', duration: -1 }
+    ] };
+    const child = { path: 'Child', folders: [], files: [{ path: 'Child/across.MOV', duration: 8 }] };
+    const index = { version: 1, root, chunks: { Child: { file: 'chunks/child.json' } } };
+    const chunk = { version: 1, root: 'Child', directories: { Child: child } };
+    const rawPaths = [...root.files, ...child.files].map(({ path }) => path);
+    const settings = [[false, 0], [true, 0], [false, 5.25], [true, 5.25], [true, 5.24]];
+    for (const [hideLivePhotoCompanions, minVideoDurationSeconds] of settings) {
+        const config = normalizeConfigCopy({ manifestPath: 'library.json', discoveryMode: 'manifest',
+            hideLivePhotoCompanions, minVideoDurationSeconds });
+        const app = await boot({ config, search: '?view=all', fetchHandler: async url => ({
+            ok: true, json: async () => url.endsWith('/library.json') ? index : chunk
+        }) });
+        const hidden = hideLivePhotoCompanions ? ['FÊTE.01.MoV', 'live.MOV'] : [];
+        if (minVideoDurationSeconds > 5.24) hidden.push('below.mkv');
+        const visible = app.state().mediaFiles.map(file => decodeURIComponent(new URL(file).pathname.slice('/frame/photos/'.length)));
+        assert.deepEqual(new Set(visible), new Set(rawPaths.filter(path => !hidden.includes(path))));
+        assert.equal(app.requests.some(url => url.includes('/photos/')), false, 'manifest filters add no media requests');
+    }
+});
+
+test('fresh and cached directory fallback filter companions and ignore stale manifest durations', async () => {
+    const source = { manifestPath: 'library.json', scanCache: true, hideLivePhotoCompanions: true, minVideoDurationSeconds: 5.25 };
+    const mediaEntries = ['A.HeIf', 'a.mOv', 'Standalone.mov', 'clip.mp4'];
+    let listings = 0;
+    const fetchHandler = async (url, { method }) => {
+        if (url.endsWith('/library.json')) return { ok: false, status: 404 };
+        if (method === 'HEAD') return { ok: true, headers: { get: () => 'Sun, 31 Aug 2026 12:00:00 GMT' } };
+        listings++;
+        return { ok: true, text: async () => '' };
+    };
+    const app = await boot({ config: normalizeConfigCopy(source), mediaEntries, fetchHandler });
+    const names = files => Array.from(files, url => url.split('/').pop()).sort();
+    const expected = ['A.HeIf', 'Standalone.mov', 'clip.mp4'];
+    assert.deepEqual(names(app.state().mediaFiles), expected);
+    assert.equal(listings, 1);
+
+    for (const bypassCache of [false, true]) {
+        vm.runInContext("persistentVideoDurations.set(mediaUrlFor('clip.mp4'), 4.9)", app.context);
+        const listing = await vm.runInContext(`scanDirectory('', { bypassCache: ${bypassCache} })`, app.context);
+        assert.deepEqual(names(listing.filePaths), expected);
+        assert.equal(vm.runInContext('persistentVideoDurations.size', app.context), 0);
+        assert.equal(listings, bypassCache ? 2 : 1);
+    }
+    const cache = JSON.parse([...app.saved].find(([key]) => key.includes('scan-manifest'))[1]);
+    assert.deepEqual(names(cache.directories[''].files.map(file => file.path)), [...mediaEntries].sort());
+
+    const unfiltered = normalizeConfigCopy({ ...source, hideLivePhotoCompanions: false, minVideoDurationSeconds: 0 });
+    const reloaded = await boot({ config: unfiltered, initialStorage: app.saved, mediaEntries, fetchHandler });
+    assert.deepEqual(names(reloaded.state().mediaFiles), [...mediaEntries].sort());
+    assert.equal(listings, 2, 'reloading restores the companion from the warm cache');
+});
+
+test('filtered album counts, covers, and progressive All Pics share the visible listing', async () => {
+    const config = normalizeConfigCopy({ manifestPath: 'library.json', thumbnailPath: 'thumbs/', discoveryMode: 'manifest',
+        hideLivePhotoCompanions: true, minVideoDurationSeconds: 5.25 });
+    const root = { path: '', folders: ['Album'], files: [{ path: 'root.jpg' }, { path: 'root-short.mp4', duration: 5.24 }] };
+    const index = { version: 1, root, chunks: { Album: { file: 'chunks/album.json' } } };
+    const files = [
+        { path: 'Album/1.mp4', duration: 5.24, thumbnailPath: 'Album/1.mp4.webp' },
+        { path: 'Album/2.MOV', duration: 6, thumbnailPath: 'Album/2.MOV.webp' },
+        { path: 'Album/2.heic', thumbnailPath: 'Album/2.heic.webp' }
+    ];
+    const chunk = { version: 1, root: 'Album', directories: { Album: { path: 'Album', folders: [], files } } };
+    const app = await boot({ config, fetchHandler: async url => ({
+        ok: true, json: async () => url.includes('/library.json') ? index : chunk
+    }) });
+    await flushAlbumCover();
+    const [card] = app.get('thumbnail-grid').querySelectorAll('.album-card');
+    assert.equal(card.dataset.directFiles, '1');
+    assert.match(card.coverImage.src, /\/Album\/2\.heic\.webp$/);
+    const { directCount } = await vm.runInContext("findAlbumCover('Album', new AbortController().signal)", app.context);
+    assert.equal(directCount.hasVideo, false);
+
+    app.context.gridRenders = [];
+    vm.runInContext(`{
+        const render = renderGridView;
+        renderGridView = (...args) => {
+            gridRenders.push(mediaFiles.map(url => url.split('/').pop()));
+            return render(...args);
+        };
+    }`, app.context);
+    await app.get('btn-view-mode').listeners.click();
+    assert.deepEqual(Array.from(app.context.gridRenders[0]), ['root.jpg'], 'first progressive render is filtered');
+    assert.deepEqual(app.state().mediaFiles.map(url => url.split('/').pop()), ['2.heic', 'root.jpg']);
+});
+
+test('confirmed deletion of a Live Photo still reveals its eligible MOV in the viewer', async () => {
+    for (const [status, duration, anotherStill] of [[404, 8, false], [410, 8, false], [404, 2, false],
+        [404, 8, true], [503, 8, false]]) {
+        const config = normalizeConfigCopy({ manifestPath: 'library.json', discoveryMode: 'manifest',
+            hideLivePhotoCompanions: true, minVideoDurationSeconds: 5 });
+        const root = { path: '', folders: [], files: [
+            { path: 'A.HEIC' }, { path: 'A.MOV', duration }, ...(anotherStill ? [{ path: 'a.heif' }] : [])
+        ] };
+        const index = { version: 1, root, chunks: {} };
+        const requests = [];
+        const app = await boot({ config, search: '?autoplay=1&shuffle=1', fetchHandler: async url => {
+            requests.push(new URL(url).pathname);
+            return url.includes('/library.json') ? { ok: true, json: async () => index } : { ok: false, status };
+        } });
+        const names = () => app.state().mediaFiles.map(file => file.split('/').pop());
+        assert.deepEqual(names(), anotherStill ? ['A.HEIC', 'a.heif'] : ['A.HEIC']);
+        await app.get('gallery-image').onerror();
+
+        const reveals = status !== 503 && duration >= 5 && !anotherStill;
+        assert.deepEqual(names(), reveals ? ['A.MOV'] : status === 503 ? ['A.HEIC'] : anotherStill ? ['a.heif'] : []);
+        assert.equal(app.state().slideshowPlaying, reveals || anotherStill || status === 503);
+        if (reveals) {
+            assert.match(app.get('gallery-video').src, /\/A\.MOV$/);
+            assert.equal(app.state().isGridViewActive, false);
+            assert.equal(vm.runInContext('persistentVideoDurations.get(mediaUrlFor("A.MOV"))', app.context), 8);
+            assert.deepEqual(Array.from(vm.runInContext('shuffleHistory', app.context), url => url.split('/').pop()), ['A.MOV']);
+        }
+        if (duration < 5) assert.equal(app.get('warning-message').textContent, 'No media matches this source’s filters.');
+        if (status === 503) assert.equal(app.get('video-error-overlay').style.display, 'flex');
+        assert.deepEqual(requests, ['/frame/library.json', '/frame/photos/A.HEIC']);
+    }
+});
+
+test('activating a stale still tile reveals its companion without rescanning the folder', async () => {
+    const config = normalizeConfigCopy({ thumbnailPath: 'thumbs/', hideLivePhotoCompanions: true, minVideoDurationSeconds: 5 });
+    const requests = [];
+    const app = await boot({ config, mediaEntries: ['A.HEIC', 'A.MOV'], fetchHandler: async (url, { method }) => {
+        requests.push([new URL(url).pathname, method]);
+        return method === 'HEAD' ? { ok: false, status: 410 } : { ok: true, text: async () => '' };
+    } });
+    const [still] = app.get('thumbnail-grid').querySelectorAll('.media-tile');
+    assert.equal(still.attributes['aria-label'], 'Open A.HEIC');
+    await still.listeners.click();
+    const [video] = app.get('thumbnail-grid').querySelectorAll('.media-tile');
+    assert.equal(video.attributes['aria-label'], 'Open A.MOV');
+    assert.equal(app.state().isGridViewActive, true);
+    assert.equal(app.get('warning-overlay').style.display, 'none');
+    assert.deepEqual(requests, [['/frame/photos/', undefined], ['/frame/photos/A.HEIC', 'HEAD']]);
+});
+
+test('revealing a companion preserves forward shuffle history and survives an in-flight refresh', async () => {
+    const config = normalizeConfigCopy({ manifestPath: 'library.json', discoveryMode: 'manifest', hideLivePhotoCompanions: true });
+    const root = { path: '', folders: ['Album'], files: [{ path: 'A.HEIC' }, { path: 'A.MOV', duration: 8 }] };
+    const index = { version: 1, root, chunks: { Album: { file: 'chunks/album.json' } } };
+    const chunk = { version: 1, root: 'Album', directories: { Album: { path: 'Album', folders: [],
+        files: [{ path: 'Album/B.jpg' }, { path: 'Album/C.jpg' }] } } };
+    let pauseChunk = false, resumeChunk, startedChunk;
+    const chunkStarted = new Promise(resolve => { startedChunk = resolve; });
+    const app = await boot({ config, search: '?view=all&autoplay=1&shuffle=1', fetchHandler: async url => {
+        if (url.endsWith('/library.json')) return { ok: true, json: async () => index };
+        if (!url.endsWith('/chunks/album.json')) return { ok: false, status: 404 };
+        if (pauseChunk) await new Promise(resolve => { resumeChunk = resolve; startedChunk(); });
+        return { ok: true, json: async () => chunk };
+    } });
+    const current = () => vm.runInContext('mediaFiles[currentIndex].split("/").pop()', app.context);
+    const next = () => app.get('nav-right').listeners.click();
+    const previous = () => app.get('nav-left').listeners.click();
+    vm.runInContext('Math.random = () => 0', app.context);
+    next(); next(); previous(); previous();
+    assert.equal(current(), 'A.HEIC');
+
+    pauseChunk = true;
+    const refresh = vm.runInContext('loadGallery({ silent: true })', app.context);
+    await chunkStarted;
+    await app.get('gallery-image').onerror();
+    assert.equal(current(), 'C.jpg', 'the next surviving history entry is replayed');
+    resumeChunk();
+    await refresh;
+    assert.equal(current(), 'C.jpg');
+    next();
+    assert.equal(current(), 'B.jpg');
+    next();
+    assert.equal(current(), 'A.MOV', 'the revealed video joins the current round as unseen');
+    assert.match(app.get('gallery-video').src, /\/A\.MOV$/);
+    previous();
+    assert.equal(current(), 'B.jpg');
+    next();
+    assert.equal(current(), 'A.MOV');
+});
+
+test('empty gallery explains filtering only when the current view excluded media', async () => {
+    const config = normalizeConfigCopy({ manifestPath: 'library.json', discoveryMode: 'manifest', minVideoDurationSeconds: 5 });
+    const root = { path: '', folders: ['Album'], files: [] };
+    const child = { path: 'Album', folders: [], files: [{ path: 'Album/short.mp4', duration: 2 }] };
+    const index = { version: 1, root, chunks: { Album: { file: 'chunks/album.json' } } };
+    const chunk = { version: 1, root: 'Album', directories: { Album: child } };
+    const fetchHandler = async url => ({ ok: true, json: async () => url.endsWith('/library.json') ? index : chunk });
+    const message = 'No media matches this source’s filters.';
+
+    const folders = await boot({ config, fetchHandler });
+    assert.notEqual(folders.get('warning-message').textContent, message, 'a descendant is outside the direct folder view');
+    await flushAlbumCover();
+    const [album] = folders.get('thumbnail-grid').querySelectorAll('.album-card');
+    assert.equal(album.hidden, false, 'an album containing filtered media stays navigable');
+    await album.listeners.click();
+    assert.equal(folders.get('warning-overlay').style.display, 'flex');
+    assert.equal(folders.get('warning-message').textContent, message);
+
+    const all = await boot({ config, search: '?view=all', fetchHandler });
+    assert.equal(all.get('warning-overlay').style.display, 'flex');
+    assert.equal(all.get('warning-message').textContent, message);
+
+    const incomplete = await boot({ config, search: '?view=all', fetchHandler: (url, options) =>
+        url.endsWith('/album.json') ? { ok: false, status: 503 } : fetchHandler(url, options) });
+    assert.equal(incomplete.get('scan-failures').hidden, false);
+    assert.equal(incomplete.get('warning-overlay').style.display, 'none');
+
+    root.folders = [];
+    root.files = [{ path: 'short.mp4', duration: 2 }];
+    const direct = await boot({ config, fetchHandler });
+    assert.equal(direct.get('warning-message').textContent, message);
+    root.files = [];
+    const empty = await boot({ config, fetchHandler });
+    assert.match(empty.get('warning-message').textContent, /Regenerate and redeploy the index after adding files/);
+    const unavailable = await boot({ config, fetchHandler: async () => ({ ok: false, status: 503 }) });
+    assert.equal(unavailable.get('warning-title').textContent, 'Published Library Unavailable');
+});
+
+for (const [order, duringRefresh, knownMovieDate] of [['oldest', false, false], ['newest', false, true],
+    ['oldest', true, true], ['newest', true, false]]) {
+    test(`revealing a MOV preserves ${order} date order ${duringRefresh ? 'during refresh' : 'immediately'}`, async () => {
+        const config = normalizeConfigCopy({ hideLivePhotoCompanions: true });
+        const photos = Array.from({ length: 2004 }, (_, i) => `photo-${i + 1}.jpg`);
+        const undated = duringRefresh && !knownMovieDate ? ['0-unknown.jpg', 'Z-unknown.jpg'] : [];
+        const epoch = Date.UTC(2026, 0, 1);
+        const names = app => app.state().mediaFiles.map(url => url.split('/').pop());
+        const heads = [];
+        let pause = false, unblock, started;
+        const blocked = new Promise(resolve => { started = resolve; });
+        const app = await boot({ config, mediaEntries: [...photos, ...undated, 'A.HEIC', 'A.MOV'], search: `?sort=${order}`,
+            fetchHandler: async (url, { method }) => {
+                if (method !== 'HEAD') {
+                    if (url.endsWith('/A.HEIC')) return { ok: false, status: 410 };
+                    return { ok: true, text: async () => '' };
+                }
+                const name = url.split('/').pop();
+                heads.push(name);
+                if (pause && name === photos[0]) await new Promise(resolve => { unblock = resolve; started(); });
+                const seconds = name === 'A.HEIC' ? 1000 : Number(/^photo-(\d+)/.exec(name)?.[1]);
+                return { ok: true, headers: { get: () => new Date(epoch + seconds * 1000).toUTCString() } };
+            } });
+        const oldest = order === 'oldest';
+        const ordered = [...(oldest ? photos : [...photos].reverse()), ...undated];
+        assert.deepEqual(names(app).filter(name => name !== 'A.HEIC'), ordered);
+        assert.equal(vm.runInContext('fileDateMissingCount', app.context), undated.length);
+        assert.equal(vm.runInContext('modifiedDateCache.size', app.context), 2000);
+        if (knownMovieDate) {
+            app.context.movieDate = epoch + 1_000_500;
+            // Reuse a date already cached when this MOV was independently visible.
+            vm.runInContext(`modifiedDateCache.delete(mediaUrlFor(${JSON.stringify(photos[500])}));
+                modifiedDateCache.set(mediaUrlFor('A.MOV'), {date: movieDate, checked: Date.now()})`, app.context);
+        }
+        vm.runInContext("enterFullScreenViewer(mediaFiles.indexOf(mediaUrlFor('A.HEIC'))); setSlideshowPlaying(true)", app.context);
+        let refresh;
+        if (duringRefresh) {
+            pause = true;
+            refresh = vm.runInContext('loadGallery({ silent: true })', app.context);
+            await blocked;
+            await new Promise(setImmediate);
+        }
+        const beforeDelete = heads.length;
+        await app.get('gallery-image').onerror();
+        const immediate = { names: names(app), missing: vm.runInContext('fileDateMissingCount', app.context) };
+        assert.equal(heads.length, beforeDelete, 'revealing the MOV makes no date or availability probe');
+        if (refresh) { unblock(); await refresh; }
+
+        const expected = [...ordered];
+        const movieIndex = knownMovieDate ? (oldest ? 1000 : photos.length - 1000) : photos.length + Math.min(1, undated.length);
+        expected.splice(movieIndex, 0, 'A.MOV');
+        const missing = undated.length + Number(!knownMovieDate);
+        if (duringRefresh) {
+            assert.deepEqual(names(app), expected, 'the in-flight refresh uses its own complete date results');
+            assert.equal(vm.runInContext('fileDateMissingCount', app.context), missing);
+        }
+        assert.deepEqual(immediate.names, expected, 'revealing the MOV preserves surviving photo order');
+        assert.equal(immediate.missing, missing);
+        assert.ok(vm.runInContext('modifiedDateCache.size', app.context) <= 2000);
+        assert.equal(heads.includes('A.MOV'), false);
+    });
+}
+
+test('the last confirmed-empty album card exposes the filtered-empty warning', async () => {
+    const config = normalizeConfigCopy({ manifestPath: 'library.json', discoveryMode: 'manifest', minVideoDurationSeconds: 5 });
+    const root = { path: '', folders: ['Child'], files: [{ path: 'short.mp4', duration: 2 }] };
+    const index = { version: 1, root, chunks: { Child: { file: 'chunks/child.json' } } };
+    const child = { path: 'Child', folders: [], files: [] };
+    const chunk = { version: 1, root: 'Child', directories: { Child: child } };
+    const fetchHandler = async url => ({ ok: true, json: async () => url.endsWith('/library.json') ? index : chunk });
+    const app = await boot({ config, fetchHandler });
+    await flushAlbumCover();
+    const [card] = app.get('thumbnail-grid').querySelectorAll('.album-card');
+    assert.equal(card.hidden, true);
+    assert.equal(app.get('warning-overlay').style.display, 'flex');
+    assert.equal(app.get('warning-message').textContent, 'No media matches this source’s filters.');
+
+    child.files = [{ path: 'Child/short.mp4', duration: 2 }];
+    const filtered = await boot({ config, fetchHandler });
+    await flushAlbumCover();
+    assert.equal(filtered.get('thumbnail-grid').querySelectorAll('.album-card')[0].hidden, false);
+    assert.equal(filtered.get('warning-overlay').style.display, 'none');
+
+    const incomplete = await boot({ config, search: '?view=all', fetchHandler: url =>
+        url.endsWith('/child.json') ? { ok: false, status: 503 } : fetchHandler(url) });
+    assert.equal(incomplete.get('scan-failures').hidden, false);
+    assert.equal(incomplete.get('warning-overlay').style.display, 'none');
+});
+
+test('filtered-empty auto manifest hides server and offline guidance while a scan failure shows it', async () => {
+    const config = normalizeConfigCopy({ manifestPath: 'library.json', minVideoDurationSeconds: 5 });
+    const index = { version: 1, root: { path: '', folders: [], files: [{ path: 'short.mp4', duration: 2 }] }, chunks: {} };
+    let failed = false;
+    const app = await boot({ config, fetchHandler: async () => failed
+        ? { ok: false, status: 503 } : { ok: true, json: async () => index } });
+    const help = ['warning-server-help', 'warning-offline-note'];
+    assert.equal(app.get('warning-overlay').style.display, 'flex');
+    assert.equal(app.get('warning-message').textContent, 'No media matches this source’s filters.');
+    for (const id of help) assert.equal(app.get(id).hidden, true, `${id} is hidden for filtered-empty views`);
+
+    failed = true;
+    await app.get('btn-refresh-grid').listeners.click();
+    assert.equal(app.get('warning-overlay').style.display, 'flex');
+    assert.equal(app.get('warning-title').textContent, 'Could not scan this folder');
+    for (const id of help) assert.equal(app.get(id).hidden, false, `${id} is visible after a genuine scan failure`);
+});
+
+for (const folder of ['', 'Parent']) {
+    test(`Scan Again restores troubleshooting after the last ${folder ? 'nested' : 'root'} album card is hidden`, async () => {
+        const config = normalizeConfigCopy({ manifestPath: 'library.json', minVideoDurationSeconds: 5 });
+        const prefix = folder ? `${folder}/` : '';
+        const listing = { path: folder, folders: ['Child'], files: [{ path: `${prefix}short.mp4`, duration: 2 }] };
+        const top = folder || 'Child';
+        const root = folder ? { path: '', folders: [top], files: [] } : listing;
+        const index = { version: 1, root, chunks: { [top]: { file: 'chunks/album.json' } } };
+        const chunk = { version: 1, root: top, directories: {
+            ...(folder ? { [folder]: listing } : {}),
+            [`${prefix}Child`]: { path: `${prefix}Child`, folders: [], files: [] }
+        } };
+        let failed = false;
+        const app = await boot({ config, search: folder ? `?album=${folder}` : '', fetchHandler: async url => failed
+            ? { ok: false, status: 503 }
+            : { ok: true, json: async () => url.includes('/library.json') ? index : chunk } });
+        await flushAlbumCover();
+        const [card] = app.get('thumbnail-grid').querySelectorAll('.album-card');
+        const help = ['warning-source-summary', 'warning-server-help', 'warning-offline-note', 'warning-open-source'];
+        const retry = app.get('btn-retry-warning');
+        assert.equal(card.hidden, true);
+        assert.equal(app.get('warning-overlay').style.display, 'flex');
+        assert.equal(app.get('warning-message').textContent, 'No media matches this source’s filters.');
+        for (const id of help) assert.equal(app.get(id).hidden, true);
+        assert.equal(retry.textContent, 'Scan Again');
+
+        failed = true;
+        assert.equal(await retry.listeners.click(), false);
+        assert.equal(app.get('warning-overlay').style.display, 'flex');
+        assert.equal(app.get('warning-title').textContent, 'Could not scan this folder');
+        for (const id of help) assert.equal(app.get(id).hidden, false, `${id} is visible after Scan Again fails`);
+        assert.equal(app.get('warning-open-source').href, 'https://example.test/frame/photos/');
+        assert.equal(app.get('scan-failures').hidden, false);
+    });
+}
+
 test('manifest EXIF sidecar URLs are manifest-relative, encoded, and reject unsafe paths', async () => {
     const app = await boot({ config: normalizeConfigCopy({ manifestPath: 'folderframe-data/library.json' }) });
     app.context.sidecarRecord = {

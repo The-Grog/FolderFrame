@@ -4,7 +4,9 @@
       "id": "photos",
       "label": "Photos",
       "path": "photos/",
-      "discoveryMode": "auto"
+      "discoveryMode": "auto",
+      "hideLivePhotoCompanions": false,
+      "minVideoDurationSeconds": 0
     }
   ],
   "defaults": {

@@ -338,8 +338,9 @@ libraries). FolderFrame detects the real container from downloaded bytes and
 uses the video viewer instead of heic-to. Safari and other HEVC-capable
 environments may play the clip; Chrome, Firefox, and some Windows systems may
 show a specific unsupported Live Photo motion message. Open original or use
-the matching still image in that case. FolderFrame does not automatically pair
-Live Photo stills and motion clips.
+the matching still image in that case. Set "hideLivePhotoCompanions": true on a
+source to hide separate .mov clips when a same-stem .heic or .heif exists in the
+same folder. See CONFIGURATION.md for both optional source media filters.
 
 HEIC conversion happens in the viewer only; grid tiles and covers use generated
 thumbnails or placeholders. Videos always try the original first. Official

@@ -134,6 +134,39 @@ source root and retains the profile and other explicit URL options.
   timestamps or unavailable/invalid storage automatically fall back to full scans.
   It is ignored in strict `"manifest"` mode.
 
+### Optional media filters
+
+Set either option independently on an entry in `folderframe.config.json` under
+`sources`. Omit both to keep all supported media visible.
+
+```json
+{
+  "id": "family",
+  "label": "Family",
+  "path": "family-photos/",
+  "manifestPath": "family-data/library.json",
+  "hideLivePhotoCompanions": true,
+  "minVideoDurationSeconds": 5.25
+}
+```
+
+- `hideLivePhotoCompanions` defaults to `false`. Set it to `true` to hide a
+  `.mov` when a `.heic` or `.heif` with the same filename stem exists in that
+  folder. Matching is case-insensitive. The still stays visible, as do
+  standalone MOVs and MOVs that match a still only in another folder.
+- `minVideoDurationSeconds` defaults to `0`, which disables the filter. A
+  positive threshold hides videos with a known manifest duration strictly
+  below it. Fractions are supported, so at `5.25` seconds a `5.24`-second video
+  is hidden and a `5.25`-second video stays visible. Missing or invalid durations
+  leave videos visible.
+
+Directory listings provide filenames, so they can match Live Photo companions.
+They do not provide video durations. Duration filtering uses the current
+published manifest and leaves videos visible when discovery falls back to a
+directory listing. Reload the page after editing the settings. Both filters
+affect album covers and counts, gallery tiles, and slideshow and Shuffle
+playback.
+
 ### Optional generated thumbnails
 
 For a large library, configure a parallel preview directory:

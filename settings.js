@@ -127,6 +127,13 @@
             if (entry.scanCache !== undefined && typeof entry.scanCache !== 'boolean') {
                 throw new Error('scanCache must be true or false');
             }
+            if (entry.hideLivePhotoCompanions !== undefined && typeof entry.hideLivePhotoCompanions !== 'boolean') {
+                throw new Error('hideLivePhotoCompanions must be true or false');
+            }
+            const minVideoDurationSeconds = entry.minVideoDurationSeconds === undefined ? 0 : entry.minVideoDurationSeconds;
+            if (!Number.isFinite(minVideoDurationSeconds) || minVideoDurationSeconds < 0) {
+                throw new Error('minVideoDurationSeconds must be a finite, nonnegative number');
+            }
             const discoveryMode = entry.discoveryMode === undefined ? 'auto' : entry.discoveryMode;
             if (!['auto', 'directory', 'manifest'].includes(discoveryMode)) {
                 throw new Error('discoveryMode must be auto, directory, or manifest');
@@ -140,7 +147,8 @@
                 manifestPath: entry.manifestPath || null, manifestUrl: manifestUrl?.href || null,
                 workerStatusPath: entry.workerStatusPath || null, workerStatusUrl: workerStatusUrl?.href || null,
                 refreshPath: entry.refreshPath || null, refreshUrl: refreshUrl?.href || null,
-                scanCache: entry.scanCache === true, discoveryMode };
+                scanCache: entry.scanCache === true, discoveryMode,
+                hideLivePhotoCompanions: entry.hideLivePhotoCompanions === true, minVideoDurationSeconds };
         });
         return {
             baseUrl, sources,

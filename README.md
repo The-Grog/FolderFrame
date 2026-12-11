@@ -228,6 +228,9 @@ manifest, then directory listings), `"directory"` (never request a manifest), or
 `"manifest"` (require the published manifest and never scan directories). Strict
 manifest mode is intended for static hosts and ignores `scanCache`.
 
+Each source can also opt in to hiding matching Live Photo `.mov` companions or
+videos shorter than a known manifest duration. See the [media filter settings](CONFIGURATION.md#optional-media-filters).
+
 Deployments that publicly serve the worker's JSON status can also set an
 optional per-source `workerStatusPath`, for example
 `"folderframe-data/worker-status.json"`. FolderFrame then shows a compact,
@@ -555,8 +558,9 @@ libraries). FolderFrame detects the container from bytes it already downloads
 and routes that file through the video viewer instead of `heic-to`. Safari and
 other HEVC-capable environments may play it; Chrome, Firefox, and some Windows
 systems may show a specific unsupported Live Photo motion message. Open original
-or use the matching still image if optional video fallback is unavailable. FolderFrame does not automatically
-pair Live Photo stills and motion clips.
+or use the matching still image if optional video fallback is unavailable. For
+separate `.mov` companions, the [optional source filter](CONFIGURATION.md#optional-media-filters)
+can hide clips that have a same-stem `.heic` or `.heif` in the same folder.
 
 HEIC conversion happens in the viewer only. Grid tiles and album covers use
 generated thumbnails or placeholders, avoiding full-image conversion while scrolling.
