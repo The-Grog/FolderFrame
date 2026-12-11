@@ -1800,7 +1800,6 @@ async function scanDirectory(folder = currentFolder, options = {}) {
     const source = activeSource;
     const url = currentDirectoryUrl(folder);
     const normalized = folder.split('/').filter(Boolean).join('/');
-    let directoryMtime = null;
     if (usesPublishedManifest()) {
         const indexed = await persistentDirectoryListing(normalized, options);
         if (indexed) {
@@ -1820,17 +1819,29 @@ async function scanDirectory(folder = currentFolder, options = {}) {
         }
         return filterFolderListing(excludeConfirmedDeletions(filePaths), folderNames, { ignored });
     };
-    if (!options.bypassCache && activeSource.scanCache) {
-        const manifest = getScanManifest();
+    const manifest = source.scanCache ? getScanManifest() : null;
+    // A forced scan fetches the listing again and needs a timestamp to cache it.
+    const directoryMtime = manifest ? await directoryModifiedTime(url, options.signal) : null;
+    if (manifest && !options.bypassCache) {
         const cached = manifest.directories[normalized];
-        directoryMtime = await directoryModifiedTime(url, options.signal);
         if (directoryMtime != null && cached?.mtime === directoryMtime &&
             Array.isArray(cached.files) && Array.isArray(cached.folders)) {
-            cached.checked = Date.now();
-            return directoryListing(cached.files.map(file => file.path), [...cached.folders], Boolean(cached.ignored));
+            const filePaths = cached.files.map(file => file?.path);
+            const validFiles = filePaths.every(path => {
+                if (typeof path !== 'string') return false;
+                const entry = settingsApi.listingEntry(path, url);
+                // Fresh listings store canonical URLs for direct media children.
+                return entry && !entry.directory && isMediaFile(entry.name) && path === url + encodeURIComponent(entry.name);
+            });
+            if (validFiles) {
+                cached.checked = Date.now();
+                return directoryListing(filePaths, [...cached.folders], Boolean(cached.ignored));
+            }
+            delete manifest.directories[normalized];
         }
     }
     const html = await resilience.request(url, { cache: 'no-store', timeout: DIRECTORY_TIMEOUT, ...options });
+    if (options.signal?.aborted || source !== activeSource) throw resilience.abortError();
     const doc = new DOMParser().parseFromString(html, 'text/html');
     const files = new Set();
     const folders = new Set();
@@ -1856,8 +1867,7 @@ async function scanDirectory(folder = currentFolder, options = {}) {
     const folderNames = Array.from(folders)
         .sort((a, b) => a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' }));
 
-    if (!options.bypassCache && activeSource.scanCache) {
-        const manifest = getScanManifest();
+    if (manifest) {
         manifest.directories[normalized] = {
             path: normalized, mtime: directoryMtime, checked: Date.now(),
             files: filePaths.map(path => {

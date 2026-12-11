@@ -2173,6 +2173,74 @@ test('fresh and cached directory fallback filter companions and ignore stale man
     assert.equal(listings, 2, 'reloading restores the companion from the warm cache');
 });
 
+test('startup repairs a malformed percent escape in one cached directory listing', async () => {
+    const config = normalizeConfigCopy({ scanCache: true, hideLivePhotoCompanions: true });
+    const root = 'https://example.test/frame/photos/';
+    const pair = ['100%25.HEIC', '100%25.MOV'];
+    const timestamp = 'Sun, 31 Aug 2026 12:00:00 GMT';
+    const listings = [], heads = [];
+    let listingUnavailable = false;
+    const fetchHandler = async (url, { method }) => {
+        if (method === 'HEAD') {
+            heads.push(url);
+            return { ok: true, headers: { get: name => name === 'Last-Modified' ? timestamp : null } };
+        }
+        listings.push(url);
+        return listingUnavailable ? { ok: false, status: 503 } : { ok: true, text: async () => '' };
+    };
+    const start = (initialStorage, search = '', mediaEntries = pair) => boot({ config, initialStorage, search, mediaEntries, fetchHandler });
+    const visibleStill = app => {
+        assert.equal(app.get('warning-overlay').style.display, 'none', app.get('warning-message').textContent);
+        assert.deepEqual(app.state().mediaFiles, [root + pair[0]]);
+        assert.deepEqual(app.get('thumbnail-grid').querySelectorAll('.media-tile').map(tile => tile.attributes['aria-label']),
+            ['Open 100%.HEIC']);
+    };
+
+    const fresh = await start();
+    visibleStill(fresh);
+    const warm = await start(fresh.saved);
+    visibleStill(warm);
+    assert.deepEqual(listings, [root], 'the valid percent pair also works on a cache hit');
+
+    const sibling = await start(warm.saved, '?album=Sibling', ['neighbor.jpg']);
+    const key = [...sibling.saved.keys()].find(key => key.includes('scan-manifest'));
+    const damaged = JSON.parse(sibling.saved.get(key));
+    const still = damaged.directories[''].files.find(file => file.path === root + pair[0]);
+    still.path = still.path.replace('%25', '%');
+    const damagedStorage = new Map(warm.saved);
+    damagedStorage.set(key, JSON.stringify(damaged));
+
+    for (const needsRetry of [false, true]) {
+        const initialGets = listings.length;
+        listingUnavailable = needsRetry;
+        const repaired = await start(damagedStorage);
+        if (needsRetry) {
+            assert.equal(repaired.get('warning-overlay').style.display, 'flex');
+            assert.equal(repaired.get('warning-title').textContent, 'Could not scan this folder');
+            assert.equal(repaired.saved.get(key), damagedStorage.get(key), 'failed repair does not write a replacement');
+            const retry = repaired.get('btn-retry-warning');
+            assert.equal(retry.textContent, 'Scan Again');
+            assert.equal(retry.hidden, false);
+            listingUnavailable = false;
+            await retry.listeners.click();
+        }
+        visibleStill(repaired);
+        assert.deepEqual(listings.slice(initialGets), needsRetry ? [root, root] : [root], 'only the damaged folder is fetched');
+        const saved = JSON.parse(repaired.saved.get(key));
+        assert.deepEqual(saved.directories[''].files.map(file => file.path).sort(), pair.map(name => root + name).sort(),
+            'storage contains the canonical URLs immediately after repair');
+        assert.equal(saved.directories[''].mtime, Date.parse(timestamp));
+        assert.deepEqual(saved.directories.Sibling, damaged.directories.Sibling);
+
+        const getsBeforeReload = listings.length;
+        const headsBeforeReload = heads.length;
+        const reloaded = await start(repaired.saved);
+        visibleStill(reloaded);
+        assert.equal(listings.length, getsBeforeReload, 'the next reload does not fetch a directory listing');
+        assert.deepEqual(heads.slice(headsBeforeReload), [root], 'the next reload checks the directory timestamp');
+    }
+});
+
 test('filtered album counts, covers, and progressive All Pics share the visible listing', async () => {
     const config = normalizeConfigCopy({ manifestPath: 'library.json', thumbnailPath: 'thumbs/', discoveryMode: 'manifest',
         hideLivePhotoCompanions: true, minVideoDurationSeconds: 5.25 });
