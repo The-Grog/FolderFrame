@@ -17,8 +17,7 @@ The main gallery remembers preferences; the supplied embed profile does not.
 
 `videoTranscodeFallback` accepts `"auto"` (default) or `"off"` under `defaults`,
 `index`, or `embed`, with the same profile precedence as other settings. The URL
-option `?videoTranscodeFallback=off` overrides the profile. It is not a saved
-browser preference. Auto first tries the original video, then checks the optional
+option `?videoTranscodeFallback=off` overrides the profile. Auto first tries the original video, then checks the optional
 same-origin Docker service only on a decode/format error. Ordinary static hosts
 need no API configuration and retain their normal unsupported-video handling.
 See [Apple media compatibility](docs/APPLE_MEDIA.md).
@@ -285,6 +284,7 @@ A minimal static package has this layout:
 FolderFrame/
 ├── index.html
 ├── app.js
+├── options.js
 ├── folderframe.config.json
 ├── photos/
 ├── thumbnails/              # optional
@@ -332,7 +332,7 @@ Omitted settings retain the lower-priority value.
 | `gridDensity` | `"comfortable"` | `"compact"`, `"comfortable"`, or `"spacious"` — grid thumbnail size |
 | `shuffle` | `false` | Boolean |
 | `autoRefresh` | `true` | Boolean: enable automatic rescanning |
-| `refreshInterval` | Index: `120`; embed: `300` | Integer seconds, 1–86400; config only |
+| `refreshInterval` | Index: `120`; embed: `300` | Integer seconds, 1–86400 |
 | `tvMode` | `false` | Boolean: TV controls and photo-frame preset |
 | `rememberPreferences` | `true` for index; `false` for embed | Boolean: read/write saved settings |
 
@@ -345,7 +345,8 @@ Precedence, from lowest to highest:
 5. Explicit URL options.
 
 Saved preferences include album, sort, interval, image sizing, view mode, shuffle,
-auto-refresh, and grid density. They are isolated by app location, profile, source
+Auto Refresh and its interval, grid density, filename and button visibility,
+Photo Info, GPS, compatible playback and both media filters. They are isolated by app location, profile, source
 ID, and source URL. Slideshow play/pause itself is not saved: `autoplay`
 controls startup. Source selection is represented by the URL, not saved as a
 global preference. Legacy preferences are imported only for the original
@@ -362,12 +363,58 @@ values. For example, `?tv=1&autoplay=0` keeps TV mode but starts paused.
 Setting `tv=0` disables TV mode; use the other URL options if you also want to
 override shuffle or autoplay that was configured separately.
 
+## Gallery options
+
+Open **Gallery options → Edit configuration**. You can also open the editor
+from an empty gallery. It always starts on **This browser**. The existing
+sort buttons still work independently.
+
+- **Save to this browser** stores choices in local storage for this app,
+  library and profile. Only selections you make are saved. Existing preferences
+  continue to work. URL options still take priority.
+- **Use default** removes a single override. **Restore deployment defaults**
+  clears this browser's choices for this library and profile when you save.
+- **Apply for this session** appears when preferences are disabled or storage
+  is unavailable. Changing **Starting album** opens the folder immediately
+  unless the link specifies an album, including the root. The URL stays
+  unchanged. Reloading drops session changes.
+- **Deployment defaults** appears only on a supporting server with editing
+  explicitly enabled and writable configuration. Static sites and older
+  servers have browser preferences only. There is no FolderFrame login.
+  Anyone with access to an enabled editor can change defaults for everyone.
+
+On Docker or Unraid, enable `FOLDERFRAME_CONFIG_EDITOR=true` outside the app
+and recreate the container. The default is `false`. Restrict access externally
+or enable editing only while needed. Disable the switch again to keep the
+saved defaults and remove write access.
+
+Deployment edits start with the saved JSON. **Shared** sets the defaults.
+**Main gallery** and **Embed** can inherit or explicitly override them, even
+with the same value. For example, set Shared to 10 seconds and Embed to 30.
+Set Embed to **Use default** to make it follow Shared again. A field marked
+**Managed by deployment** shows the environment variable controlling it.
+Clear the variable in the container settings to use the saved value.
+
+**Libraries** edits existing libraries by ID. Renaming a library changes
+its label. Paths, mounts, worker endpoints and media files stay untouched.
+Manifest-only mode requires an available manifest. Directory listings cannot
+filter videos by length. The threshold remains saved if discovery temporarily
+falls back to a directory listing.
+
+Filters, gallery layout, playback preferences and sorting apply on save.
+Reload for saved startup source, album, autoplay, TV mode or controls visibility.
+Changing the saved starting album clears the current album link created by
+gallery navigation. An explicit `?album=` link still takes priority.
+If the gallery menu is hidden, open the gallery with
+`?controls=1&tv=0&autoplay=0&remember=0`. If the configuration changed
+elsewhere, reload and reapply your edits. Cancel discards unsaved drafts.
+
 ## URL overrides
 
 Set `showFilenames: false` in defaults, index, or embed to hide the viewer's
 filename and grid media captions. Album names, accessible media labels, and
 error details remain available. This is a display preference, not a privacy
-or access-control feature. It is not saved in browser preferences.
+or access-control feature.
 Override it with `?showFilenames=0` or `?showFilenames=1`.
 
 Set `showDownloadButton` or `showCopyButton` to `false` under `defaults`,
@@ -525,8 +572,7 @@ defaults; the existing controls still change the current session normally.
 
 `refreshInterval` sets automatic folder rescanning in **seconds**: index defaults
 to 120 (two minutes), embed to 300 (five minutes). Allowed values are integers
-from 1 to 86400. It is a config-only setting, not a saved browser preference
-or URL option. `autoRefresh: false` disables automatic rescanning. Automatic
+from 1 to 86400. You can set this in Gallery options or the configuration file. `autoRefresh: false` disables automatic rescanning. Automatic
 refresh is suspended while a published manifest is active (and while discovery
 is pending); if `auto` discovery falls back to directory listings, the saved
 Auto Refresh preference resumes. **Refresh** remains available for an

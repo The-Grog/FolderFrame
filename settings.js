@@ -13,7 +13,10 @@
     const SORT_MODES = Object.freeze(['filename', 'filename-desc', 'oldest', 'newest']);
     const BOOLEAN_KEYS = ['shuffle', 'autoRefresh', 'tvMode', 'autoplay', 'rememberPreferences', 'controls', 'showFilenames',
         'showDownloadButton', 'showCopyButton', 'showButtonLabels', 'showExifPanel', 'showGps'];
-    const SAVED_KEYS = ['album', 'view', 'sort', 'folderSort', 'interval', 'imageMode', 'shuffle', 'autoRefresh', 'gridDensity'];
+    const SAVED_KEYS = ['album', 'view', 'sort', 'folderSort', 'interval', 'imageMode', 'shuffle', 'autoRefresh', 'gridDensity',
+        'refreshInterval', 'showFilenames', 'showButtonLabels', 'showDownloadButton', 'showCopyButton',
+        'showExifPanel', 'showGps', 'videoTranscodeFallback'];
+    const FILTER_KEYS = ['hideLivePhotoCompanions', 'minVideoDurationSeconds'];
     const INTERVALS = [3, 5, 10, 15, 30, 60, 300, 900, 3600];
 
     function object(value) {
@@ -188,7 +191,23 @@
         return layer;
     }
 
-    function resolveSettings(config, search, readStored = () => null) {
+    function validatePreferences(saved, sources) {
+        if (!object(saved)) throw new Error('Saved settings must be an object');
+        const selected = Object.fromEntries(SAVED_KEYS.filter(key => key in saved).map(key => [key, saved[key]]));
+        const result = validateSettings(selected, sources);
+        if ('hideLivePhotoCompanions' in saved) {
+            if (typeof saved.hideLivePhotoCompanions !== 'boolean') throw new Error('Invalid companion preference');
+            result.hideLivePhotoCompanions = saved.hideLivePhotoCompanions;
+        }
+        if ('minVideoDurationSeconds' in saved) {
+            const duration = saved.minVideoDurationSeconds;
+            if (!Number.isFinite(duration) || duration < 0) throw new Error('Invalid duration preference');
+            result.minVideoDurationSeconds = duration;
+        }
+        return result;
+    }
+
+    function resolveSettings(config, search, readStored = () => null, session = null) {
         const warnings = [];
         const params = new URLSearchParams(search);
         const profile = params.get('profile') === 'embed' ? 'embed' : 'index';
@@ -197,7 +216,7 @@
         settings = applyLayer(settings, config.defaults);
         settings = applyLayer(settings, config[profile]);
         const overrides = urlSettings(params, config.sources, warnings);
-        const source = config.sources.find(item => item.id === (overrides.source || settings.source));
+        const source = { ...config.sources.find(item => item.id === (overrides.source || settings.source)) };
         settings.source = source.id;
         const configuredAutoRefresh = [config.defaults, config[profile]].some(layer =>
             Object.prototype.hasOwnProperty.call(layer, 'autoRefresh') || layer.tvMode === true);
@@ -208,7 +227,10 @@
         if (usesManifest && !configuredAutoRefresh) settings.autoRefresh = false;
         const remember = overrides.rememberPreferences ?? settings.rememberPreferences;
         const preferenceKey = `folderframe.preferences:${config.baseUrl}:${profile}:${source.id}:${source.url}`;
-        if (remember) {
+        let preferences = {};
+        if (session) {
+            preferences = validatePreferences(session, config.sources);
+        } else if (remember) {
             try {
                 let raw = readStored(preferenceKey);
                 // Preserve pre-config preferences only for the original Photos source in index.
@@ -221,16 +243,15 @@
                             autoRefresh: old.autoRefresh, tvMode: old.tvMode });
                     }
                 }
-                if (raw) {
-                    const saved = JSON.parse(raw);
-                    if (!object(saved)) throw new Error('Saved settings must be an object');
-                    const selected = Object.fromEntries(SAVED_KEYS.filter(key => key in saved).map(key => [key, saved[key]]));
-                    settings = applyLayer(settings, validateSettings(selected, config.sources));
-                }
+                if (raw) preferences = validatePreferences(JSON.parse(raw), config.sources);
             } catch (error) { warnings.push(`Could not load saved preferences: ${error.message}`); }
         }
+        for (const [key, value] of Object.entries(preferences)) {
+            if (FILTER_KEYS.includes(key)) source[key] = value;
+            else settings[key] = value;
+        }
         settings = applyLayer(settings, overrides);
-        return { settings, profile, source, preferenceKey, warnings };
+        return { settings, profile, source, preferenceKey, preferences, overrides, warnings };
     }
 
     function directoryUrl(source, folder = '') {
@@ -275,7 +296,8 @@
         return new URL(relative.split('/').map(encodeURIComponent).join('/') + '.webp', source.thumbnailUrl).href;
     }
 
-    const api = { normalizeConfig, resolveSettings, directoryUrl, mediaUrl, relativeMediaPath, listingEntry, thumbnailUrl, SORT_MODES };
+    const api = { normalizeConfig, resolveSettings, validateSettings, validatePreferences, directoryUrl, mediaUrl,
+        relativeMediaPath, listingEntry, thumbnailUrl, SORT_MODES, INTERVALS, SAVED_KEYS, FILTER_KEYS };
     if (typeof module !== 'undefined' && module.exports) module.exports = api;
     else root.FolderFrameSettings = api;
 })(typeof globalThis !== 'undefined' ? globalThis : this);

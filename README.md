@@ -261,7 +261,7 @@ Put settings in `defaults` for both profiles or in `index`/`embed` to override t
 | `gridDensity` | `"comfortable"` | `"compact"`, `"comfortable"`, or `"spacious"` — grid thumbnail size |
 | `shuffle` | `false` | Boolean |
 | `autoRefresh` | `true` | Boolean: enable automatic rescanning |
-| `refreshInterval` | Index: `120`; embed: `300` | Integer seconds, 1–86400; config only |
+| `refreshInterval` | Index: `120`; embed: `300` | Integer seconds, 1–86400 |
 | `tvMode` | `false` | Boolean: fit/shuffle/auto-refresh/autoplay preset |
 | `autoplay` | `false` | Boolean: enter viewer and start slideshow |
 | `controls` | `true` | Boolean: false opens viewer without controls; videos are muted |
@@ -318,12 +318,20 @@ To restore the controls, use `controls=1`. Browser video-autoplay and fullscreen
 restrictions still apply. See [CONFIGURATION.md](CONFIGURATION.md) for source
 examples, all URL aliases, validation rules, and full precedence details.
 
+## Gallery options
+
+Open **Gallery options → Edit configuration** to change sorting, slideshow
+preferences, visibility, refresh timing and media filters for this browser.
+Static sites work without a backend. Compatible deployments can opt into
+**Deployment defaults** with `FOLDERFRAME_CONFIG_EDITOR=true`. Anyone with
+WebUI access can then change the saved configuration. See
+[Gallery options](CONFIGURATION.md#gallery-options) for setup and recovery.
+
 ## Refresh frequency and long slideshows
 
 `refreshInterval` sets automatic folder rescanning in **seconds**: index defaults
 to 120 (two minutes), embed to 300 (five minutes). Allowed values are integers
-from 1 to 86400. It is a config-only setting, not a saved browser preference
-or URL option. `autoRefresh: false` disables automatic rescanning. Automatic
+from 1 to 86400. You can set this in Gallery options or the configuration file. `autoRefresh: false` disables automatic rescanning. Automatic
 refresh is suspended while a published manifest is active (and while discovery
 is pending); if `auto` discovery falls back to directory listings, the saved
 Auto Refresh preference resumes. **Refresh** remains available for an
@@ -373,6 +381,7 @@ Keep the files arranged like this:
     │   └── folderframe-logo.png
     ├── styles.css
     ├── app.js
+    ├── options.js
     ├── resilience.js
     ├── settings.js
     ├── folderframe.config.json
@@ -442,6 +451,7 @@ The web root should contain:
     index.html
     styles.css
     app.js
+    options.js
     resilience.js
     settings.js
     folderframe.config.json
@@ -758,6 +768,7 @@ appdata itself; run the helper manually or on a schedule.
 FolderFrame/
 ├── index.html
 ├── app.js
+├── options.js
 ├── folderframe.config.json
 ├── photos/
 ├── thumbnails/              # optional

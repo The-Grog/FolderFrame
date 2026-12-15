@@ -12,6 +12,7 @@ on:
       - "docs/images/folderframe-logo-back.png"
       - "app.js"
       - "about.js"
+      - "options.js"
       - "build-info.json"
       - "scripts/write_build_info.py"
       - "settings.js"
@@ -70,7 +71,7 @@ jobs:
         shell: bash
         run: |
           mkdir -p _site/docs/images
-          cp index.html app.js about.js settings.js resilience.js styles.css THIRD_PARTY_NOTICES.md LICENSE _site/
+          cp index.html app.js about.js options.js settings.js resilience.js styles.css THIRD_PARTY_NOTICES.md LICENSE _site/
           cp -R vendor _site/
           cp docs/images/folderframe-logo.png docs/images/folderframe-logo-back.png docs/images/folderframe-icon.png _site/docs/images/
           cp -R demo-photos demo-thumbnails demo-manifest _site/
@@ -162,6 +163,7 @@ jobs:
         run: |
           test -s _site/index.html
           test -s _site/about.js
+          test -s _site/options.js
           test -s _site/build-info.json
           test -s _site/vendor/heic-to-1.5.2/heic-to.js
           test -s _site/THIRD_PARTY_NOTICES.md

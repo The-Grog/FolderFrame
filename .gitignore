@@ -13,6 +13,9 @@ photos/*
 # Local Codex project state.
 .codex/
 
+# Deployment editor lock when this checkout serves as the config directory.
+/folderframe.config.json.lock
+
 # Common local artifacts.
 .DS_Store
 Thumbs.db

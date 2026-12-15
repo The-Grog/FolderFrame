@@ -39,6 +39,7 @@ Keep the files arranged like this:
     ├── index.html
     ├── styles.css
     ├── app.js
+    ├── options.js
     ├── resilience.js
     ├── settings.js
     ├── folderframe.config.json
@@ -176,6 +177,7 @@ Typical static package layout:
     FolderFrame/
     |-- index.html
     |-- app.js
+    |-- options.js
     |-- folderframe.config.json
     |-- photos/
     |-- thumbnails/                 (optional)
@@ -231,6 +233,7 @@ The web root should contain:
     index.html
     styles.css
     app.js
+    options.js
     resilience.js
     settings.js
     folderframe.config.json
@@ -495,7 +498,7 @@ it, adjusting the scroll position if a refresh moved it.
 
 Set showFilenames to false in defaults, index, or embed to hide viewer filenames
 and grid media captions. Default: true. URL override: ?showFilenames=0 or 1.
-This setting is not saved in browser preferences; album names, accessible labels,
+You can also set this in Gallery options. Album names, accessible labels,
 and error details remain available. It is not a privacy or access-control feature.
 
 Set showDownloadButton or showCopyButton to false in defaults, index, or embed
@@ -806,12 +809,14 @@ LICENSE
 FolderFrame application code is MIT. The separate decoder uses LGPL terms;
 see LICENSE and THIRD_PARTY_NOTICES.md for licenses and corresponding sources.
 
+Open Gallery options > Edit configuration for local preferences. See
+CONFIGURATION.md for optional server-side editing and recovery.
+
 ## Refresh frequency and long slideshows
 
 `refreshInterval` sets automatic folder rescanning in **seconds**: index defaults
 to 120 (two minutes), embed to 300 (five minutes). Allowed values are integers
-from 1 to 86400. It is a config-only setting, not a saved browser preference
-or URL option. `autoRefresh: false` disables automatic rescanning.
+from 1 to 86400. You can set this in Gallery options or the configuration file. `autoRefresh: false` disables automatic rescanning.
 
 Set it under `defaults` for both profiles or under `index`/`embed` separately:
 

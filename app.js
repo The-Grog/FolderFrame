@@ -589,8 +589,11 @@ function resetPersistentManifest({ cacheBust = false } = {}) {
     updatePhotoInfoAvailability();
 }
 
+// Unicode mode matches lone surrogates without rejecting valid pairs such as emoji.
+const invalidManifestCharacter = /[\\\x00-\x1f\ud800-\udfff]/u;
+
 function safeManifestPath(value, { allowEmpty = false } = {}) {
-    if (typeof value !== 'string' || /[\\\x00-\x1f]/.test(value)) return null;
+    if (typeof value !== 'string' || invalidManifestCharacter.test(value)) return null;
     const parts = value.split('/').filter(Boolean);
     if ((!allowEmpty && !parts.length) || parts.some(part => part === '.' || part === '..')) return null;
     return parts.join('/');
@@ -625,7 +628,8 @@ function validateManifestRecord(record, expectedPath) {
         !Array.isArray(record.files) || !Array.isArray(record.folders)) return null;
     const folders = [];
     for (const name of record.folders) {
-        if (typeof name !== 'string' || !name || /[\/\\\x00-\x1f]/.test(name) || ['.', '..'].includes(name)) return null;
+        if (typeof name !== 'string' || !name || name.includes('/') ||
+            invalidManifestCharacter.test(name) || ['.', '..'].includes(name)) return null;
         if (isIgnoredDirectoryName(name)) continue;
         folders.push(name);
     }
@@ -650,10 +654,13 @@ function applyManifestAssets(file, { thumbnail, exif, duration }) {
 
 function manifestMediaUrl(path) { return mediaUrlFor(path.split('/').pop(), parentFolder(path)); }
 
+function isShortVideo(metadata) {
+    return metadata?.duration != null && metadata.duration < activeSource.minVideoDurationSeconds;
+}
+
 function listingFromManifest(record, expectedPath, manifestMetadata, valid = validateManifestRecord(record, expectedPath)) {
     if (!valid) return null;
     const deleted = confirmedDeletions.get(activeSource);
-    const minDuration = activeSource.minVideoDurationSeconds;
     const filePaths = [], shortVideos = [];
     for (const entry of valid.files) {
         const file = manifestMediaUrl(entry.path);
@@ -668,8 +675,7 @@ function listingFromManifest(record, expectedPath, manifestMetadata, valid = val
         };
         manifestMetadata?.set(file, metadata);
         applyManifestAssets(file, metadata);
-        const tooShort = metadata.duration !== null && metadata.duration < minDuration;
-        if (tooShort) shortVideos.push(file);
+        if (isShortVideo(metadata)) shortVideos.push(file);
         else filePaths.push(file);
     }
     const listing = filterFolderListing(filePaths, [...valid.folders], { shortVideos, manifestMetadata });
@@ -1016,7 +1022,9 @@ window.addEventListener('DOMContentLoaded', async () => {
     updateControlStates();
     updateFullscreenButton();
     const loaded = await loadGallery({ preserveView: false });
-    if (loaded !== false) updateFolderHistory(currentFolder, 'replace');
+    // Keep the landing URL intact. An inherited album must not become an
+    // explicit URL override the next time this page reloads.
+    if (loaded !== false) updateFolderHistory(currentFolder, 'replace', { keepUrl: true });
     updateGalleryHeaderLayout();
     startAutoRefreshTimer();
     startWorkerStatusPolling({ reset: true });
@@ -1028,8 +1036,8 @@ window.addEventListener('DOMContentLoaded', async () => {
     }
 });
 
-window.addEventListener('popstate', async () => {
-    const folder = new URL(location.href).searchParams.get('album') || '';
+window.addEventListener('popstate', async event => {
+    const folder = event?.state?.folderFrameAlbum ?? new URL(location.href).searchParams.get('album') ?? '';
     if (folder !== currentFolder) await navigateToFolder(folder, { historyMode: 'none' });
 });
 
@@ -1080,27 +1088,167 @@ function mediaUrlFor(filename, folder = currentFolder) {
     return settingsApi.mediaUrl(activeSource, folder, filename);
 }
 
-function updateFolderHistory(folder, mode = 'push') {
+function hasNavigationAlbum() {
+    const state = window.history?.state;
+    return state?.folderFrameNavigation && state.folderFrameAlbum ===
+        (new URL(location.href).searchParams.get('album') ?? '');
+}
+
+function updateFolderHistory(folder, mode = 'push', { keepUrl = false } = {}) {
     if (!window.history?.pushState) return;
     const url = new URL(location.href);
-    if (folder) url.searchParams.set('album', folder);
-    else url.searchParams.delete('album');
-    const state = { ...(window.history.state || {}), folderFrameAlbum: folder };
+    if (!keepUrl) {
+        if (folder) url.searchParams.set('album', folder);
+        else url.searchParams.delete('album');
+    }
+    // History state survives reloads but does not travel with a copied link.
+    const state = { ...window.history.state, folderFrameAlbum: folder,
+        folderFrameNavigation: !keepUrl || Boolean(hasNavigationAlbum()) };
     window.history[mode === 'replace' ? 'replaceState' : 'pushState'](state, '', url);
 }
 
-function savePreferences() {
-    if (!rememberPreferences || !preferenceKey) return;
+function clearNavigationAlbum() {
+    if (!hasNavigationAlbum()) return;
+    const url = new URL(location.href);
+    url.searchParams.delete('album');
+    window.history.replaceState({ ...window.history.state, folderFrameNavigation: false }, '', url);
+}
+
+function optionsSearch() {
+    const params = new URLSearchParams(location.search);
+    if (hasNavigationAlbum()) params.delete('album');
+    return params;
+}
+
+// Scans and URL overrides must never turn inherited defaults into local choices.
+let browserPreferences = {};
+let sessionOnly = false;
+let galleryProfile;
+let galleryDirectories = new Map();
+
+function savePreferences(changes) {
+    Object.assign(browserPreferences, changes);
+    if (!rememberPreferences || sessionOnly || !preferenceKey) return;
     try {
-        localStorage.setItem(preferenceKey, JSON.stringify({
-            album: currentFolder, interval: slideshowInterval, imageMode,
-            shuffle: shuffleEnabled, autoRefresh: autoRefreshEnabled,
-            view: galleryViewMode, sort: sortMode, folderSort: folderSortMode, gridDensity
-        }));
+        localStorage.setItem(preferenceKey, JSON.stringify(browserPreferences));
     } catch (error) {
-        // Storage can be unavailable in privacy modes and embedded contexts.
+        sessionOnly = true;
         console.warn('Could not save FolderFrame preferences:', error);
     }
+}
+
+function browserContext() {
+    const source = galleryConfig.sources.find(item => item.id === activeSource.id);
+    const params = new URLSearchParams({ profile: galleryProfile, source: source.id });
+    const defaults = settingsApi.resolveSettings(galleryConfig, params).settings;
+    const { overrides } = settingsApi.resolveSettings(galleryConfig, optionsSearch());
+    if (rememberPreferences && !sessionOnly) {
+        try {
+            const key = preferenceKey + ':probe';
+            localStorage.setItem(key, '1');
+            localStorage.removeItem(key);
+        } catch { sessionOnly = true; }
+    }
+    return { source, profile: galleryProfile, defaults, overrides, preferences: { ...browserPreferences },
+        sessionOnly: !rememberPreferences || sessionOnly, discovery: runtimeDiscoveryMode };
+}
+
+function applyBrowserPreferences(preferences, persistent) {
+    const params = optionsSearch();
+    params.set('source', activeSource.id);
+    const next = settingsApi.resolveSettings(galleryConfig, params, undefined, preferences);
+    if (persistent) {
+        try {
+            // An empty object also suppresses pre-config legacy migration after Restore.
+            localStorage.setItem(preferenceKey, JSON.stringify(next.preferences));
+        } catch {
+            sessionOnly = true;
+            return false;
+        }
+    }
+    const albumChanged = next.preferences.album !== browserPreferences.album;
+    if (persistent && albumChanged) clearNavigationAlbum();
+    browserPreferences = next.preferences;
+    const sessionAlbum = !persistent && albumChanged ? next.settings.album : undefined;
+    applyGalleryOptions(next, sessionAlbum);
+    return true;
+}
+
+function applyDeploymentDefaults(runtime) {
+    const config = settingsApi.normalizeConfig(runtime, location.href);
+    const source = config.sources.find(item => item.id === activeSource.id);
+    if (!source || source.url !== activeSource.url) return;
+    const params = optionsSearch();
+    params.set('source', activeSource.id);
+    const startupAlbum = cfg => settingsApi.resolveSettings(cfg, params).settings.album;
+    const newStartingAlbum = hasNavigationAlbum() && startupAlbum(galleryConfig) !== startupAlbum(config);
+    galleryConfig = config;
+    const keepSession = sessionOnly || (!rememberPreferences &&
+        !settingsApi.resolveSettings(config, params).settings.rememberPreferences);
+    const next = settingsApi.resolveSettings(config, params, key => localStorage.getItem(key),
+        keepSession ? browserPreferences : null);
+    rememberPreferences = next.settings.rememberPreferences;
+    browserPreferences = next.preferences;
+    if (newStartingAlbum) {
+        // Navigation also remembers the last folder. Retire only that choice,
+        // leaving an independent browser override and all other settings intact.
+        if (browserPreferences.album === window.history.state.folderFrameAlbum) {
+            delete browserPreferences.album;
+            savePreferences({});
+        }
+        clearNavigationAlbum();
+    }
+    for (const option of $('select-source').options) {
+        const item = config.sources.find(candidate => candidate.id === option.value);
+        if (item) option.textContent = item.label;
+    }
+    applyGalleryOptions(next);
+}
+
+function applyGalleryOptions({ settings, source }, sessionAlbum) {
+    const discoveryChanged = activeSource.discoveryMode !== source.discoveryMode;
+    const filtersChanged = settingsApi.FILTER_KEYS.some(key => activeSource[key] !== source[key]);
+    const rebuild = discoveryChanged || filtersChanged || galleryViewMode !== settings.view ||
+        sortMode !== settings.sort || folderSortMode !== settings.folderSort || sortDateSource !== settings.sortDateSource;
+    // Identity keys confirmed deletions and the current shuffle round.
+    Object.assign(activeSource, source);
+    if (discoveryChanged) resetPersistentManifest();
+    galleryViewMode = settings.view;
+    sortMode = settings.sort;
+    folderSortMode = settings.folderSort;
+    sortDateSource = settings.sortDateSource;
+    slideshowInterval = settings.interval;
+    imageMode = settings.imageMode;
+    setShuffleEnabled(settings.shuffle);
+    autoRefreshEnabled = settings.autoRefresh;
+    refreshInterval = settings.refreshInterval;
+    applyGridDensity(settings.gridDensity);
+    applyDisplaySettings(settings);
+    clearAutoRefreshTimer();
+    startAutoRefreshTimer();
+    updateControlStates();
+    renderBreadcrumb();
+    if (sessionAlbum !== undefined && sessionAlbum !== currentFolder) {
+        // Apply all changes in one scan. Keep the landing URL for the next reload.
+        void navigateToFolder(sessionAlbum, { keepUrl: true });
+    } else if (rebuild) {
+        pendingGallerySorts = {};
+        if (discoveryChanged) loadedGallery = null;
+        void loadGallery({ optionsChanged: true, reuseListings: !discoveryChanged && !isScanning });
+    } else if (isGridViewActive && !isScanning) renderGridView();
+}
+
+function applyDisplaySettings(startupSettings) {
+    showDownloadButton = startupSettings.showDownloadButton;
+    showCopyButton = startupSettings.showCopyButton;
+    showExifPanel = startupSettings.showExifPanel;
+    showGps = startupSettings.showGps;
+    videoTranscodeFallback = startupSettings.videoTranscodeFallback;
+    btnDownload.hidden = !showDownloadButton;
+    btnCopyLink.hidden = !showCopyButton || !imageClipboardAvailable();
+    if (btnCopyFilename) btnCopyFilename.hidden = btnCopyLink.hidden;
+    document.body.classList.toggle('hide-filenames', !startupSettings.showFilenames);
+    document.body.classList.toggle('hide-viewer-button-labels', !startupSettings.showButtonLabels);
 }
 
 async function loadConfiguration() {
@@ -1119,21 +1267,14 @@ async function loadConfiguration() {
     }
     const resolved = settingsApi.resolveSettings(galleryConfig, location.search, key => localStorage.getItem(key));
     const startupSettings = resolved.settings;
+    galleryProfile = resolved.profile;
+    browserPreferences = resolved.preferences;
     activeSource = resolved.source;
     runtimeDiscoveryMode = usesPublishedManifest() ? 'pending' : 'directory';
     preferenceKey = resolved.preferenceKey;
     rememberPreferences = startupSettings.rememberPreferences;
     controlsEnabled = startupSettings.controls;
-    showDownloadButton = startupSettings.showDownloadButton;
-    showCopyButton = startupSettings.showCopyButton;
-    showExifPanel = startupSettings.showExifPanel;
-    showGps = startupSettings.showGps;
-    videoTranscodeFallback = startupSettings.videoTranscodeFallback;
-    btnDownload.hidden = !showDownloadButton;
-    btnCopyLink.hidden = !showCopyButton || !imageClipboardAvailable();
-    if (btnCopyFilename) btnCopyFilename.hidden = btnCopyLink.hidden;
-    document.body.classList.toggle('hide-filenames', !startupSettings.showFilenames);
-    document.body.classList.toggle('hide-viewer-button-labels', !startupSettings.showButtonLabels);
+    applyDisplaySettings(startupSettings);
     document.body.classList.toggle('controls-free', !controlsEnabled);
     currentFolder = startupSettings.album;
     galleryViewMode = startupSettings.view;
@@ -1813,12 +1954,15 @@ async function scanDirectory(folder = currentFolder, options = {}) {
     options.onDiscovery?.('directory');
     const directoryListing = (filePaths, folderNames, ignored) => {
         if (options.signal?.aborted || activeSource !== source) throw resilience.abortError();
+        options.listingCache?.directories.set(normalized, { filePaths, folderNames, ignored });
         // Directory listings have no durations, even after a manifest-backed scan.
         if (persistentVideoDurations.size) {
             for (const file of filePaths) persistentVideoDurations.delete(file);
         }
         return filterFolderListing(excludeConfirmedDeletions(filePaths), folderNames, { ignored });
     };
+    const prior = options.listingCache?.reuse?.get(normalized);
+    if (prior) return directoryListing(prior.filePaths, prior.folderNames, prior.ignored);
     const manifest = source.scanCache ? getScanManifest() : null;
     // A forced scan fetches the listing again and needs a timestamp to cache it.
     const directoryMtime = manifest ? await directoryModifiedTime(url, options.signal) : null;
@@ -1935,7 +2079,7 @@ async function scanDirectoryRecursive(folder = currentFolder, visited = new Set(
             let dir;
             try {
                 dir = item.listing || await scanDirectory(normalized, {
-                    signal, bypassCache: options.bypassCache, onDiscovery: options.onDiscovery,
+                    signal, bypassCache: options.bypassCache, onDiscovery: options.onDiscovery, listingCache: options.listingCache,
                     manifestMetadata: options.manifestMetadata, recheckDeleted: options.recheckDeleted
                 });
             } catch (error) {
@@ -2201,7 +2345,7 @@ async function cycleSort(button) {
         updateControlStates();
         updateGalleryHeaderLayout();
         sizeOptionsMenu(gridOptionsMenu);
-        savePreferences();
+        savePreferences(folders ? { folderSort: next } : { sort: next });
     } catch (error) {
         if (current() && error.name !== 'AbortError') console.warn('FolderFrame: sort failed.', error);
     } finally {
@@ -2224,7 +2368,7 @@ function cycleGridDensity() {
     const order = ['compact', 'comfortable', 'spacious'];
     applyGridDensity(order[(order.indexOf(gridDensity) + 1) % order.length]);
     updateControlStates();
-    savePreferences();
+    savePreferences({ gridDensity });
     if (isGridViewActive) renderGridView();
 }
 
@@ -2387,10 +2531,46 @@ function handleMissingFolder(folder) {
     setScanStatus('Album no longer available', true);
     renderBreadcrumb();
     showWarning(true);
-    savePreferences();
+    savePreferences({ album: currentFolder });
 }
 
-async function loadGallery({ preserveView = true, forceCacheClear = false, silent = false, automatic = false } = {}) {
+function recoverFailedSubtrees(previous, result, filterFolders, manifestMetadata) {
+    const unavailable = result.failedFolders.map(path => currentDirectoryUrl(path));
+    const deleted = confirmedDeletions.get(activeSource);
+    const recovered = new Map();
+    function retain(file) {
+        if (deleted?.has(file) || !unavailable.some(prefix => file.startsWith(prefix))) return;
+        const folder = parentFolder(settingsApi.relativeMediaPath(activeSource, file));
+        if (!recovered.has(folder)) recovered.set(folder, new Set());
+        recovered.get(folder).add(file);
+    }
+
+    // The previous visible list and its filter evidence together describe
+    // the last known files, including MOVs and clips that can become visible.
+    for (const file of previous.files) retain(file);
+    for (const { shortVideos, companionCandidates } of previous.filterFolders.values()) {
+        for (const file of shortVideos) retain(file);
+        for (const file of companionCandidates) retain(file);
+    }
+    for (const [folder, files] of recovered) {
+        const eligible = [], shortVideos = [];
+        for (const file of files) {
+            const metadata = previous.metadata?.get(file);
+            if (metadata && manifestMetadata) {
+                manifestMetadata.set(file, metadata);
+                applyManifestAssets(file, metadata);
+            }
+            if (isShortVideo(metadata)) shortVideos.push(file);
+            else eligible.push(file);
+        }
+        const listing = filterFolderListing(eligible, [], { shortVideos, manifestMetadata });
+        if (listing.filters) filterFolders.set(folder, listing.filters);
+        for (const file of listing.filePaths) result.files.push(file);
+    }
+}
+
+async function loadGallery({ preserveView = true, forceCacheClear = false, silent = false, automatic = false,
+    optionsChanged = false, reuseListings = false } = {}) {
     if (isScanning && silent) return;
     // A refresh adopts the in-flight choices. Their previous owners may settle after cancellation.
     const selections = preserveView ? { ...pendingGallerySorts } : {};
@@ -2406,6 +2586,8 @@ async function loadGallery({ preserveView = true, forceCacheClear = false, silen
     const current = () => scanSession === session && !session.signal.aborted;
     const manifestMetadata = usesPublishedManifest() ? new Map() : null;
     const filterFolders = new Map();
+    const directories = new Map();
+    const listingCache = { directories, reuse: reuseListings ? galleryDirectories : null };
     let usedManifest = false, usedDirectory = false;
     const noteDiscovery = discovery => {
         if (discovery === 'manifest') usedManifest = true;
@@ -2419,11 +2601,11 @@ async function loadGallery({ preserveView = true, forceCacheClear = false, silen
     $('scan-loading').hidden = false;
     const retryPublishedManifest = usesPublishedManifest() && (!automatic || runtimeDiscoveryMode !== 'directory');
     setRuntimeDiscoveryMode(retryPublishedManifest ? 'pending' : 'directory');
-    if (retryPublishedManifest) resetPersistentManifest({ cacheBust: forceCacheClear });
+    if (retryPublishedManifest && !(reuseListings && persistentManifestState?.index)) resetPersistentManifest({ cacheBust: forceCacheClear });
     setScanStatus(retryPublishedManifest ? 'Loading library…' : 'Scanning folders…');
     try {
         const listing = await scanDirectory(folder, {
-            signal: session.signal, bypassCache: forceCacheClear, onDiscovery: noteDiscovery,
+            signal: session.signal, bypassCache: forceCacheClear, onDiscovery: noteDiscovery, listingCache,
             includeFolderDates: mode === 'folders', manifestMetadata, recheckDeleted: forceCacheClear
         });
         if (!current()) return;
@@ -2432,7 +2614,7 @@ async function loadGallery({ preserveView = true, forceCacheClear = false, silen
         // Recursive discovery and final sorting continue below; viewer refreshes stay atomic.
         // A same-gallery refresh keeps the full listing until it can reconcile
         // the round. A partial preview would make already seen URLs look deleted.
-        const progressive = mode === 'all' && isGridViewActive && !silent && !(previous && shuffleRound?.seen.size);
+        const progressive = !optionsChanged && mode === 'all' && isGridViewActive && !silent && !(previous && shuffleRound?.seen.size);
         if (progressive) {
             fileDateMissingCount = null;
             updateFileSortButton();
@@ -2482,7 +2664,7 @@ async function loadGallery({ preserveView = true, forceCacheClear = false, silen
                 await publishDiscovered(false);
             }, {
                 bypassCache: forceCacheClear,
-                onDiscovery: noteDiscovery,
+                onDiscovery: noteDiscovery, listingCache,
                 manifestMetadata, filterFolders, recheckDeleted: forceCacheClear,
                 onTopComplete: () => {
                     if (!current() || !totalTopFolders) return;
@@ -2496,20 +2678,7 @@ async function loadGallery({ preserveView = true, forceCacheClear = false, silen
         await publishDiscovered(true);
         // Recover from the last completed listing, since previews contain only newly discovered files.
         if (previous && result.failedFolders.length) {
-            const unavailable = result.failedFolders.map(path => currentDirectoryUrl(path));
-            for (const [path, filters] of previous.filterFolders) {
-                if (unavailable.some(prefix => currentDirectoryUrl(path).startsWith(prefix))) filterFolders.set(path, filters);
-            }
-            const discoveredFiles = new Set(result.files);
-            for (const file of excludeConfirmedDeletions(previous.files)) {
-                if (discoveredFiles.has(file) || !unavailable.some(prefix => file.startsWith(prefix))) continue;
-                result.files.push(file);
-                const metadata = previous.metadata?.get(file);
-                if (metadata && manifestMetadata) {
-                    manifestMetadata.set(file, metadata);
-                    applyManifestAssets(file, metadata);
-                }
-            }
+            recoverFailedSubtrees(previous, result, filterFolders, manifestMetadata);
         }
         const [sorted, sortedFolders] = await Promise.all([
             sortMediaFiles(excludeConfirmedDeletions(result.files), fileOrder, forceCacheClear, session.signal, manifestMetadata),
@@ -2535,6 +2704,7 @@ async function loadGallery({ preserveView = true, forceCacheClear = false, silen
         const retained = replaceMediaFiles(sortedFiles, mediaFiles[currentIndex], { advanceShuffle });
         subfolders = sortedFolders;
         galleryFolderDates = listing.folderDates ?? null;
+        galleryDirectories = directories;
         galleryFilterFolders = filterFolders;
         loadedGallery = { source: activeSource, folder, mode, files: mediaFiles, metadata: manifestMetadata,
             dates: activeSource.hideLivePhotoCompanions ? sorted.dates : null, filterFolders, failedFolders: result.failedFolders };
@@ -2549,11 +2719,13 @@ async function loadGallery({ preserveView = true, forceCacheClear = false, silen
         missingFolderRecovery = null;
         updateEmptyGalleryWarning({ failedFolders: result.failedFolders });
         renderBreadcrumb();
+        const durationFallback = usedDirectory && usesPublishedManifest() && activeSource.minVideoDurationSeconds > 0;
         setScanStatus(result.failedFolders.length ? 'Scan incomplete — some folders unavailable' :
+            durationFallback ? 'Directory fallback · Videos without durations remain visible' :
             (usedManifest ? 'Using published library' :
                 `Folders scanned ${new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}`),
             Boolean(result.failedFolders.length));
-        if (!preserveView || (wasGrid && (changed || forceCacheClear)) || !mediaFiles.length) {
+        if (!preserveView || (wasGrid && (changed || forceCacheClear || optionsChanged)) || !mediaFiles.length) {
             renderGridView();
         } else if (!wasGrid && !retained) {
             const playback = { automaticPlayback: slideshowPlaying };
@@ -2563,7 +2735,12 @@ async function loadGallery({ preserveView = true, forceCacheClear = false, silen
             mediaIndex.textContent = `${currentIndex + 1} / ${mediaFiles.length}`;
         }
         updatePhotoInfoAvailability();
-        savePreferences();
+        if (selections.files || selections.folders) {
+            savePreferences({
+                ...(selections.files && { sort: fileOrder }),
+                ...(selections.folders && { folderSort: folderOrder })
+            });
+        }
         return true;
     } catch (error) {
         if (!current() || error.name === 'AbortError') return;
@@ -3115,7 +3292,7 @@ function renderBreadcrumb() {
     updateGalleryHeaderLayout();
 }
 
-async function navigateToFolder(folder, { historyMode = 'push' } = {}) {
+async function navigateToFolder(folder, { historyMode = 'push', keepUrl = false } = {}) {
     scanSession?.abort();
     stopViewerSession(); stopGridSession();
     missingFolderRecovery = null;
@@ -3137,8 +3314,9 @@ async function navigateToFolder(folder, { historyMode = 'push' } = {}) {
         if (historyMode === 'none') updateFolderHistory(previousFolder, 'replace');
         return false;
     }
+    if (succeeded) savePreferences({ album: currentFolder });
     if (succeeded !== false && historyMode !== 'none' && folder !== previousFolder) {
-        updateFolderHistory(folder, historyMode);
+        updateFolderHistory(folder, historyMode, { keepUrl });
     }
     return succeeded !== false;
 }
@@ -3683,7 +3861,6 @@ function renderGridView() {
     helpHint.style.display = 'none';
     video.pause();
     cancelSlideshowTimer();
-    savePreferences();
 }
 
 function enterFullScreenViewer(index, { automaticPlayback = false } = {}) {
@@ -3944,7 +4121,6 @@ function showMedia(index, { preservePhotoInfo = false, automaticPlayback = false
     } else {
         playVideoSource(filepath);
     }
-    savePreferences();
 }
 
 function showMediaError(kind, filepath, error) {
@@ -4176,7 +4352,7 @@ function setShuffleEnabled(enabled) {
 function toggleShuffle() {
     setShuffleEnabled(!shuffleEnabled);
     updateControlStates();
-    savePreferences();
+    savePreferences({ shuffle: shuffleEnabled });
 }
 
 function applyTransform() {
@@ -4226,7 +4402,7 @@ function toggleImageMode() {
         resetZoomAndPan();
         applyImageRotation();
     }
-    savePreferences();
+    savePreferences({ imageMode });
 }
 
 function handleWheel(e) {
@@ -4252,6 +4428,13 @@ function handleWheel(e) {
 function setupEventListeners() {
     video.addEventListener('volumechange', rememberViewerVideoMute);
     let aboutPlayback = null;
+    window.FolderFrameOptions?.init({
+        browserContext, applyBrowserPreferences, applyDeploymentDefaults,
+        onOpen: () => setGridOptionsOpen(false),
+        validManifest: index => index?.version === PERSISTENT_MANIFEST_VERSION &&
+            index.chunks && typeof index.chunks === 'object' && !Array.isArray(index.chunks) &&
+            Boolean(index.root && validateManifestRecord(index.root, ''))
+    });
     window.FolderFrameAbout?.init({
         onOpen() {
             aboutPlayback = { playing: slideshowPlaying, videoPlaying: !video.paused,
@@ -4284,7 +4467,7 @@ function setupEventListeners() {
         galleryViewMode = 'folders';
         updateControlStates();
         await navigateToFolder('');
-        savePreferences();
+        savePreferences({ view: galleryViewMode });
     });
     $('select-source').addEventListener('change', event => {
         const url = new URL(location.href);
@@ -4313,7 +4496,7 @@ function setupEventListeners() {
         }
     });
     btnShuffle.addEventListener('click', toggleShuffle);
-    btnAutoRefresh.addEventListener('click', () => { autoRefreshEnabled = !autoRefreshEnabled; updateControlStates(); startAutoRefreshTimer(); savePreferences(); });
+    btnAutoRefresh.addEventListener('click', () => { autoRefreshEnabled = !autoRefreshEnabled; updateControlStates(); startAutoRefreshTimer(); savePreferences({ autoRefresh: autoRefreshEnabled }); });
     btnViewMode.addEventListener('click', async () => {
         scanSession?.abort();
         galleryViewMode = galleryViewMode === 'all' ? 'folders' : 'all';
@@ -4321,7 +4504,7 @@ function setupEventListeners() {
         stopSlideshow();
         updateControlStates();
         await loadGallery({ preserveView: false });
-        savePreferences();
+        savePreferences({ view: galleryViewMode });
     });
     btnTvMode.addEventListener('click', toggleTvMode);
     navLeft.addEventListener('click', () => prevMedia({ preservePhotoInfo: true }));
@@ -4353,7 +4536,7 @@ function setupEventListeners() {
     selectInterval.addEventListener('change', e => {
         slideshowInterval = Number(e.target.value);
         if (slideshowPlaying && isPhotoActive()) startSlideshowTimer();
-        savePreferences();
+        savePreferences({ interval: slideshowInterval });
     });
     btnFullscreen.addEventListener('click', toggleFullscreen);
     document.addEventListener('fullscreenchange', handleFullscreenChange);
@@ -4371,7 +4554,7 @@ function setupEventListeners() {
     $('btn-next-media-error').addEventListener('click', nextMedia);
 
     window.addEventListener('keydown', e => {
-        if ($('about-dialog')?.open || !controlsEnabled) return;
+        if ($('about-dialog')?.open || $('options-dialog')?.open || !controlsEnabled) return;
         if (e.defaultPrevented || e.isComposing || e.ctrlKey || e.altKey || e.metaKey) return;
         if (e.key === 'Escape') {
             const [menu, opener, setOpen] = isGridViewActive
@@ -4447,7 +4630,7 @@ function setupEventListeners() {
         });
     });
     window.addEventListener('click', event => {
-        if ($('about-dialog')?.open) return;
+        if ($('about-dialog')?.open || $('options-dialog')?.open) return;
         if (!event.target?.closest?.('#viewer-options')) setViewerOptionsOpen(false);
         if (!photoInfoPanel.hidden && !event.target?.closest?.('#photo-info-panel, #btn-photo-info, #viewer-options, #nav-left, #nav-right')) {
             closePhotoInfo();
@@ -4547,7 +4730,6 @@ async function toggleTvMode() {
         showUI();
         startWorkerStatusPolling();
     }
-    savePreferences();
 }
 
 function handleMouseDown(e) {
@@ -4765,7 +4947,6 @@ function handleFullscreenChange() {
         updateControlStates();
         showUI();
         startWorkerStatusPolling();
-        savePreferences();
     }
 }
 
@@ -4798,7 +4979,7 @@ function showUI() {
     resetIdleTimer();
 }
 function hideUI() {
-    if ($('about-dialog')?.open) return;
+    if ($('about-dialog')?.open || $('options-dialog')?.open) return;
     if (isGridViewActive || isDragging || isPinching || mediaFailed || !photoInfoPanel.hidden || !viewerOptionsMenu.hidden) return;
     if (document.activeElement?.matches?.(':focus-visible') &&
         document.activeElement?.closest?.('#overlay-header, .nav-arrow')) return;
@@ -4810,7 +4991,7 @@ function hideUI() {
     document.body.classList.add('cursor-hidden');
 }
 function resetIdleTimer() {
-    if ($('about-dialog')?.open) return;
+    if ($('about-dialog')?.open || $('options-dialog')?.open) return;
     if (!controlsEnabled) return;
     if (idleTimer) clearTimeout(idleTimer);
     if (isGridViewActive) return;

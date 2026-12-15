@@ -29,6 +29,7 @@ jobs:
         run: |
           node --check app.js
           node --check about.js
+          node --check options.js
           node --check settings.js
           node --check resilience.js
       - name: Run application tests

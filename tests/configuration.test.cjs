@@ -1406,7 +1406,7 @@ test('refresh timing has profile defaults and validated config overrides', () =>
         assert.equal(api.resolveSettings(config, '?profile=embed').settings.refreshInterval, 300);
     }
     const config = normalize({ defaults: { refreshInterval: 120 }, embed: { refreshInterval: 600 } });
-    assert.equal(api.resolveSettings(config, '', () => JSON.stringify({ refreshInterval: 1 })).settings.refreshInterval, 120);
+    assert.equal(api.resolveSettings(config, '', () => JSON.stringify({ refreshInterval: 1 })).settings.refreshInterval, 1);
     assert.equal(api.resolveSettings(config, '?profile=embed').settings.refreshInterval, 600);
     for (const value of [0, -1, 1.5, 86401, '60', null]) {
         assert.throws(() => normalize({ defaults: { refreshInterval: value } }));
@@ -1475,8 +1475,8 @@ test('a pending file sort survives Auto Refresh but cancels on album navigation'
         assert.equal(app.get('sort-label').textContent, refreshing ? 'Date ↑' : 'Z–#');
         assert.equal(app.get('btn-sort').disabled, false);
         const saved = JSON.parse(app.saved.get(vm.runInContext('preferenceKey', app.context)));
-        assert.equal(saved.sort, refreshing ? 'oldest' : 'filename-desc');
-        assert.equal(saved.folderSort, 'filename-desc');
+        assert.equal(saved.sort, refreshing ? 'oldest' : undefined, 'only a completed user selection persists');
+        assert.equal(saved.folderSort, undefined, 'an untouched URL choice is not a browser preference');
     }
 });
 
@@ -2558,6 +2558,26 @@ test('manifest EXIF sidecar URLs are manifest-relative, encoded, and reject unsa
     assert.equal(vm.runInContext("persistentExifUrls.get('https://example.test/frame/photos/snow%20%23100%25%20%E6%97%A5%E6%9C%AC.jpg')", app.context),
         'https://example.test/frame/folderframe-data/exif.d/snow%20%23100%25%20%E6%97%A5%E6%9C%AC.jpg.json');
     assert.equal(vm.runInContext("persistentExifUrls.has('https://example.test/frame/photos/unsafe.jpg')", app.context), false);
+});
+
+test('manifest preflight and discovery reject unpaired surrogates but accept valid Unicode pairs', async () => {
+    const config = normalizeConfigCopy({ manifestPath: 'library.json', discoveryMode: 'manifest' });
+    let hooks;
+    const optionsApi = { init(value) { hooks = value; } };
+    const root = { path: '', folders: [], files: [{ path: 'photo-\ud83d\udcf7.jpg' }] };
+    const index = { version: 1, root, chunks: {} };
+    const load = () => boot({ config, optionsApi, fetchHandler: async () => ({ ok: true, json: async () => index }) });
+    const app = await load();
+    assert.ok(app.state().mediaFiles[0].endsWith('photo-%F0%9F%93%B7.jpg'));
+    assert.equal(hooks.validManifest({ ...index, root: { ...root, folders: ['Trip-\ud83d\udcf7'] } }), true);
+    for (const bad of ['bad\ud800', 'bad\udfff', '\ud800x\udfff']) {
+        for (const record of [{ files: [{ path: bad + '.jpg' }] }, { folders: [bad] }]) {
+            index.root = { ...root, ...record };
+            assert.equal(hooks.validManifest(index), false);
+            const invalid = await load();
+            assert.equal(invalid.get('warning-title').textContent, 'Published Library Unavailable');
+        }
+    }
 });
 
 test('auto discovery falls back from an invalid manifest and refresh revalidates it', async () => {
@@ -4927,7 +4947,7 @@ test('legacy video tiles retain browser previews and detached posters cannot sta
 
 async function boot({ search = '', config = shipped, configFailure = false, storageBlocked = false,
     empty = false, initialStorage = new Map(), fetchHandler = null, mobile = false, trackIntervals = false, aboutApi = null,
-    mediaEntries = ['photo.jpg'], videoPlay = null } = {}) {
+    mediaEntries = ['photo.jpg'], videoPlay = null, historyState = null, optionsApi = null } = {}) {
     class Element {
         constructor() { this.style = {}; this.children = []; this.listeners = {}; this.dataset = {}; this.hidden = false; this._innerHTML = ''; this.classList = { add() {}, remove() {}, toggle() {} }; }
         addEventListener(name, fn) { this.listeners[name] = fn; }
@@ -5005,6 +5025,11 @@ async function boot({ search = '', config = shipped, configFailure = false, stor
     const sourceLabels = [new Element(), new Element()];
     const warnings = [];
     const historyCalls = { push: [], replace: [] };
+    function recordHistory(mode, url) {
+        historyCalls[mode].push(String(url));
+        context.location.href = String(url);
+        context.location.search = new URL(url).search;
+    }
     let animationFrames = 0;
     const documentElement = new Element();
     documentElement.style.setProperty = (name, value) => { documentElement.style[name] = value; };
@@ -5013,16 +5038,17 @@ async function boot({ search = '', config = shipped, configFailure = false, stor
         ClipboardItem: class { constructor(items) { this.items = items; } },
         navigator: { clipboard: { writeText: async () => {}, write: async () => {} } },
         console: { warn(...items) { warnings.push(items.map(String).join(' ')); }, info() {}, log() {}, error() {} },
-        window: { FolderFrameAbout: aboutApi, FolderFrameSettings: api, isSecureContext: true, innerWidth: mobile ? 480 : 1280,
+        window: { FolderFrameAbout: aboutApi, FolderFrameOptions: optionsApi, FolderFrameSettings: api,
+            isSecureContext: true, innerWidth: mobile ? 480 : 1280,
             matchMedia() { return { matches: mobile }; }, addEventListener(name, fn) { listeners[name] = fn; },
-            history: { state: null, pushState(state, title, url) { this.state = state; historyCalls.push.push(String(url)); },
-                replaceState(state, title, url) { this.state = state; historyCalls.replace.push(String(url)); } } },
+            history: { state: historyState, pushState(state, title, url) { this.state = state; recordHistory('push', url); },
+                replaceState(state, title, url) { this.state = state; recordHistory('replace', url); } } },
         document: { getElementById: get, createElement: tag => Object.assign(new Element(), { tagName: String(tag).toUpperCase() }), head: new Element(),
             createDocumentFragment: () => { const fragment = new Element(); fragment.isFragment = true; return fragment; },
             querySelectorAll: () => sourceLabels,
             addEventListener(name, fn) { documentListeners[name] = fn; }, body: new Element(), documentElement, hidden: false },
         location: { href: base + search, search, assign(url) { this.assigned = url; } },
-        localStorage: { getItem(key) { if (storageBlocked) throw new Error('Blocked'); return saved.get(key) || null; },
+        localStorage: { removeItem(key) { saved.delete(key); }, getItem(key) { if (storageBlocked) throw new Error('Blocked'); return saved.get(key) || null; },
             setItem(key, value) { if (storageBlocked) throw new Error('Blocked'); saved.set(key, value); } },
         fetch: async (url, options = {}) => {
             requests.push(url);
@@ -5301,4 +5327,265 @@ test('About suspends viewer playback, blocks shortcuts, and preserves Photo Info
     hooks.onClose();
     assert.equal(app.state().slideshowPlaying, true);
     assert.equal(app.get('photo-info-panel').hidden, false);
+});
+
+// Exercise the same callbacks used by the options dialog, including all async rescans.
+async function applyOptions(app, changes, persistent = true) {
+    const load = app.context.loadGallery;
+    let pending;
+    app.context.loadGallery = options => { pending = load(options); return pending; };
+    try {
+        const saved = app.context.applyBrowserPreferences(changes, persistent);
+        await pending;
+        return saved;
+    } finally { app.context.loadGallery = load; }
+}
+
+test('options save explicit preferences only, preserve URL priority and reset this profile only', async () => {
+    const app = await boot({ search: '?sort=newest&interval=60', trackIntervals: true });
+    const key = vm.runInContext('preferenceKey', app.context);
+    const embedKey = key.replace(':index:', ':embed:');
+    app.saved.set(embedKey, '{"interval":30}');
+    assert.equal(app.saved.has(key), false);
+    const choices = { showFilenames: false, interval: 10, refreshInterval: 17, minVideoDurationSeconds: 0 };
+    assert.ok(await applyOptions(app, choices));
+    assert.equal(app.state().slideshowInterval, 60);
+    assert.equal([...app.intervals.values()][0].delay, 17000);
+    assert.deepEqual(JSON.parse(app.saved.get(key)), choices);
+    app.get('btn-grid-density').listeners.click();
+    assert.deepEqual(JSON.parse(app.saved.get(key)), { ...choices, gridDensity: 'spacious' });
+    const again = await boot({ initialStorage: app.saved });
+    assert.equal(again.state().slideshowInterval, 10);
+    assert.equal(vm.runInContext('sortMode', again.context), 'filename');
+    await applyOptions(again, {});
+    assert.equal(again.state().slideshowInterval, 5);
+    assert.deepEqual(JSON.parse(again.saved.get(key)), {});
+    assert.equal(again.saved.get(embedKey), '{"interval":30}');
+});
+
+test('options apply only to the session with disabled or unavailable storage, and report a failed write', async () => {
+    for (const options of [{ storageBlocked: true }, { search: '?remember=0' }]) {
+        const app = await boot(options);
+        assert.equal(app.context.browserContext().sessionOnly, true);
+        assert.ok(await applyOptions(app, { interval: 10 }, false));
+        assert.equal(app.state().slideshowInterval, 10);
+        assert.equal(app.saved.has(vm.runInContext('preferenceKey', app.context)), false);
+    }
+    const app = await boot();
+    app.context.localStorage.setItem = () => { throw new Error('full'); };
+    assert.equal(await applyOptions(app, { interval: 10 }), false);
+    assert.equal(app.state().slideshowInterval, 5);
+    assert.equal(app.context.browserContext().sessionOnly, true);
+});
+
+test('live filters reuse All Pics manifest records and keep the shuffle round on restore', async () => {
+    const config = normalizeConfigCopy({ manifestPath: 'library.json' });
+    const root = { path: '', files: [{ path: 'live.HEIC' }, { path: 'live.MOV', duration: 8 }], folders: ['Child'] };
+    const index = { version: 1, root, chunks: { Child: { file: 'child.json' } } };
+    const child = { path: 'Child', folders: [], files: [{ path: 'Child/clip.mp4', duration: 4.9 }] };
+    const chunk = { version: 1, root: 'Child', directories: { Child: child } };
+    let gets = 0;
+    const app = await boot({ config, search: '?view=all&shuffle=1', fetchHandler: async url => {
+        gets++;
+        return { ok: true, json: async () => url.endsWith('/library.json') ? index : chunk };
+    } });
+    assert.equal(app.state().mediaFiles.length, 3);
+    vm.runInContext('ensureShuffleHistory(); markShuffleSeen(mediaFiles.find(name => name.endsWith(".HEIC")))', app.context);
+    await applyOptions(app, { hideLivePhotoCompanions: true, minVideoDurationSeconds: 5 });
+    assert.deepEqual(app.state().mediaFiles.map(file => file.split('/').pop()), ['live.HEIC']);
+    assert.equal(vm.runInContext('shuffleRound.seen.has(mediaFiles[0])', app.context), true);
+    await applyOptions(app, {});
+    assert.equal(app.state().mediaFiles.length, 3);
+    assert.equal(vm.runInContext('shuffleRound.remaining.length', app.context), 2);
+    assert.equal(gets, 2, 'one manifest and one chunk for all three renders');
+});
+
+test('directory filters reuse original names and a fallback threshold applies again after Refresh', async () => {
+    const app = await boot({ mediaEntries: ['photo.HEIC', 'photo.MOV'] });
+    const count = app.requests.length;
+    await applyOptions(app, { hideLivePhotoCompanions: true });
+    assert.equal(app.state().mediaFiles.length, 1);
+    await applyOptions(app, {});
+    assert.equal(app.state().mediaFiles.length, 2);
+    assert.equal(app.requests.length, count);
+
+    let offline = true;
+    const config = normalizeConfigCopy({ manifestPath: 'library.json', minVideoDurationSeconds: 5 });
+    const fallback = await boot({ config, mediaEntries: ['short.mp4'], fetchHandler: async url => {
+        if (new URL(url).pathname.endsWith('/library.json')) return offline ? { ok: false, status: 404 } : {
+            ok: true, json: async () => ({ version: 1, chunks: {},
+                root: { path: '', folders: [], files: [{ path: 'short.mp4', duration: 4.9 }] } })
+        };
+        return { ok: true, text: async () => '' };
+    } });
+    assert.match(fallback.get('scan-status').textContent, /without durations/);
+    assert.equal(fallback.state().mediaFiles.length, 1);
+    offline = false;
+    await vm.runInContext('loadGallery({ forceCacheClear: true })', fallback.context);
+    assert.equal(fallback.state().mediaFiles.length, 0);
+    assert.doesNotMatch(fallback.get('scan-status').textContent, /without durations/);
+    await applyOptions(fallback, { minVideoDurationSeconds: 0 });
+    assert.equal(fallback.state().mediaFiles.length, 1);
+    assert.equal(fallback.get('warning-overlay').style.display, 'none');
+});
+
+test('starting album changes survive reload without replacing explicit album links or breaking Back', async () => {
+    const first = { ...shipped, defaults: { ...shipped.defaults, album: 'Old' } };
+    const next = { ...first, defaults: { ...first.defaults, album: 'New' } };
+    for (const query of ['?sort=filename-desc', '?album=Linked', '?album=']) {
+        const app = await boot({ config: first, search: query });
+        const expected = query.includes('album=') ? query.slice(7) : 'New';
+        app.get('select-source').options = [];
+        app.context.applyDeploymentDefaults(next);
+        const url = new URL(app.historyCalls.replace.at(-1));
+        assert.equal(url.search, query);
+        const reloaded = await boot({ config: next, search: url.search, initialStorage: app.saved });
+        assert.equal(reloaded.state().currentFolder, expected);
+    }
+    const app = await boot({ config: first });
+    const state = app.context.window.history.state;
+    await vm.runInContext("navigateToFolder('Other')", app.context);
+    await app.windowListeners.popstate({ state });
+    assert.equal(app.state().currentFolder, 'Old');
+});
+
+test('browser and deployment starting albums supersede generated navigation on reload', async () => {
+    const config = { ...shipped, defaults: { ...shipped.defaults, album: 'Old' } };
+    for (const scope of ['browser', 'deployment']) {
+        for (const reloadFirst of [false, true]) {
+            let app = await boot({ config, search: '?sort=oldest' });
+            const reload = next => boot({ config: next, search: app.context.location.search,
+                historyState: app.context.window.history.state, initialStorage: app.saved });
+            await app.context.navigateToFolder('Trip');
+            assert.equal(app.context.location.search, '?sort=oldest&album=Trip');
+            if (reloadFirst) app = await reload(config);
+            assert.equal(app.state().currentFolder, 'Trip');
+            await applyOptions(app, { ...app.context.browserContext().preferences, interval: 10 });
+            assert.equal(app.context.location.search, '?sort=oldest&album=Trip');
+            let next = config;
+            if (scope === 'browser') {
+                await applyOptions(app, { interval: 10, album: 'New' });
+            } else {
+                next = { ...config, defaults: { ...config.defaults, album: 'New' } };
+                app.get('select-source').options = [];
+                app.context.applyDeploymentDefaults(next);
+            }
+            assert.equal(app.context.location.search, '?sort=oldest', scope);
+            assert.equal(app.historyCalls.push.length, reloadFirst ? 0 : 1);
+            const loaded = await reload(next);
+            assert.equal(loaded.state().currentFolder, 'New', scope);
+            assert.equal(loaded.state().slideshowInterval, 10);
+        }
+    }
+});
+
+test('session album respects explicit links including the root without navigating or rescanning', async () => {
+    const config = { ...shipped, defaults: { ...shipped.defaults, album: 'Old' } };
+    for (const album of ['Linked', '']) {
+        const search = '?album=' + album + '&remember=0';
+        const app = await boot({ config, search });
+        const before = app.requests.length;
+        assert.ok(await applyOptions(app, { album: 'SessionNew', interval: 10 }, false));
+        assert.equal(app.state().currentFolder, album);
+        assert.equal(app.state().slideshowInterval, 10);
+        assert.equal(app.context.location.search, search);
+        assert.equal(app.historyCalls.push.length, 0);
+        assert.equal(app.requests.length, before);
+    }
+});
+
+test('session album applies immediately through navigation with no preference write or extra scan', async () => {
+    const config = { ...shipped, defaults: { ...shipped.defaults, album: 'Old' } };
+    for (const options of [{ search: '?remember=0' }, { storageBlocked: true }]) {
+        const app = await boot({ config, ...options });
+        const landing = app.context.window.history.state;
+        const before = app.requests.length;
+        await applyOptions(app, { album: 'New', sort: 'filename-desc' }, false);
+        assert.equal(app.state().currentFolder, 'New');
+        assert.equal(app.requests.length - before, 1);
+        assert.equal(app.historyCalls.push.length, 1);
+        assert.equal(app.context.location.search, options.search ?? '');
+        const reloaded = await boot({ config, ...options, initialStorage: app.saved,
+            historyState: app.context.window.history.state });
+        assert.equal(reloaded.state().currentFolder, 'Old');
+        assert.equal(app.saved.has(vm.runInContext('preferenceKey', app.context)), false);
+        const changed = app.context.window.history.state;
+        await app.windowListeners.popstate({ state: landing });
+        assert.equal(app.state().currentFolder, 'Old');
+        await app.windowListeners.popstate({ state: changed });
+        assert.equal(app.state().currentFolder, 'New');
+    }
+});
+
+test('filter edits reapply both rules to failed All Pics subtrees including previously hidden media', async () => {
+    const config = normalizeConfigCopy({ manifestPath: 'library.json', discoveryMode: 'manifest',
+        hideLivePhotoCompanions: true, minVideoDurationSeconds: 5 });
+    const index = { version: 1, root: { path: '', folders: ['Child'], files: [{ path: 'root.jpg', mtime: 20 }] },
+        chunks: { Child: { file: 'child.json' } } };
+    const child = { path: 'Child', folders: [], files: [
+        { path: 'Child/kept.jpg', mtime: 10 }, { path: 'Child/live.HEIC', mtime: 30 },
+        { path: 'Child/live.MOV', mtime: 40, duration: 8 }, { path: 'Child/short.mp4', mtime: 50, duration: 3 }
+    ] };
+    let failing = false;
+    const app = await boot({ config, search: '?view=all&sort=oldest', fetchHandler: async url => {
+        if (new URL(url).pathname.endsWith('/library.json')) return { ok: true, json: async () => index };
+        if (failing) return { ok: false, status: 503 };
+        return { ok: true, json: async () => ({ version: 1, root: 'Child', directories: { Child: child } }) };
+    } });
+    const files = () => app.state().mediaFiles.map(url => url.split('/').pop());
+    const refresh = () => app.get('btn-refresh-grid').listeners.click();
+    const visible = ['kept.jpg', 'root.jpg', 'live.HEIC'];
+    assert.deepEqual(files(), visible);
+    failing = true;
+    await refresh();
+    assert.deepEqual(files(), visible);
+    await applyOptions(app, { hideLivePhotoCompanions: false });
+    assert.deepEqual(files(), [...visible, 'live.MOV']);
+    await applyOptions(app, { minVideoDurationSeconds: 0 });
+    assert.deepEqual(files(), [...visible, 'short.mp4']);
+    await applyOptions(app, { minVideoDurationSeconds: 12 });
+    assert.deepEqual(files(), visible);
+    await refresh();
+    await applyOptions(app, { hideLivePhotoCompanions: false, minVideoDurationSeconds: 0 });
+    assert.deepEqual(files(), [...visible, 'live.MOV', 'short.mp4']);
+    assert.equal(vm.runInContext('persistentVideoDurations.get(mediaFiles.at(-1))', app.context), 3);
+    assert.equal(app.get('scan-failures').hidden, false);
+    failing = false;
+    child.files = [];
+    await refresh();
+    assert.deepEqual(files(), ['root.jpg']);
+    await applyOptions(app, {});
+    assert.deepEqual(files(), ['root.jpg']);
+});
+
+test('deployment draft preserves explicit overrides, masks and TV presets without mutating the saved config', () => {
+    const runtime = {
+        sources: [{ id: 'one', label: 'Main', path: 'photos/' }, { id: 'two', label: 'Archive', path: 'archive/' }],
+        defaults: { interval: 15, shuffle: false }, embed: { interval: 30, shuffle: false, tvMode: true }
+    };
+    const edits = {};
+    const remote = { runtime, saved: { ...runtime, defaults: { interval: 10, shuffle: false } } };
+    const before = JSON.stringify(remote);
+    const context = vm.createContext({ window: { FolderFrameSettings: api }, location: { href: base + '?interval=900' } });
+    vm.runInContext(fs.readFileSync(path.join(__dirname, '../options.js'), 'utf8'), context);
+    const { preview, setChange } = context.window.FolderFrameOptions;
+    const model = () => preview(remote, edits);
+    assert.equal(model().index.interval, 15);
+    assert.equal(model().embed.interval, 30);
+    assert.equal(model().index.refreshInterval, 120);
+    assert.equal(model().embed.refreshInterval, 300);
+    assert.equal(model().embed.autoplay, true);
+    assert.equal(model().embed.shuffle, false);
+    setChange(remote, edits, 'embed', 'interval', undefined);
+    setChange(remote, edits, 'embed', 'shuffle', undefined);
+    setChange(remote, edits, 'index', 'shuffle', false);
+    setChange(remote, edits, 'sources.two', 'minVideoDurationSeconds', 0);
+    assert.equal(model().embed.shuffle, true);
+    assert.equal(model().embed.interval, 15);
+    assert.deepEqual(JSON.parse(JSON.stringify(edits)), {
+        embed: { interval: null, shuffle: null }, index: { shuffle: false }, 'sources.two': { minVideoDurationSeconds: 0 }
+    });
+    setChange(remote, edits, 'index', 'shuffle', undefined);
+    assert.equal(Object.hasOwn(edits, 'index'), false);
+    assert.equal(JSON.stringify(remote), before);
 });
