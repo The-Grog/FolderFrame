@@ -689,6 +689,38 @@ function listingFromManifest(record, expectedPath, manifestMetadata, valid = val
     return listing;
 }
 
+function manifestRoot(index) {
+    if (index?.version !== PERSISTENT_MANIFEST_VERSION || !index.chunks ||
+        typeof index.chunks !== 'object' || Array.isArray(index.chunks)) return null;
+    return validateManifestRecord(index.root, '');
+}
+
+// Validate the resolved destination, including for absolute and root-relative
+// references. Keep the original URL encoding for the actual request.
+function resolveManifestChunk(descriptor, manifestUrl) {
+    const file = descriptor?.file;
+    if (typeof file !== 'string' || !file || file !== file.trim() || invalidManifestCharacter.test(file) ||
+        /[?#]|%2f/i.test(file)) return null;
+    try {
+        const index = new URL(manifestUrl);
+        const chunk = new URL(file, index);
+        if (chunk.origin !== index.origin || chunk.username || chunk.password) return null;
+        const directory = index.pathname.slice(0, index.pathname.lastIndexOf('/') + 1);
+        if (!chunk.pathname.startsWith(directory)) return null;
+        const path = decodeURIComponent(chunk.pathname).replace(/\/+/g, '/');
+        if (invalidManifestCharacter.test(path) || !path.slice(path.lastIndexOf('/') + 1).trim() ||
+            path === decodeURIComponent(index.pathname).replace(/\/+/g, '/')) return null;
+        return chunk;
+    } catch { return null; }
+}
+
+// Require complete references when switching to Manifest only. During ordinary
+// scans, let each subtree fall back or recover independently if a chunk fails.
+function validManifestForOptions(index, manifestUrl) {
+    const root = manifestRoot(index);
+    return Boolean(root && root.folders.every(name => resolveManifestChunk(index.chunks[name], manifestUrl)));
+}
+
 async function ensurePersistentManifest(signal) {
     if (!usesPublishedManifest()) return null;
     if (!persistentManifestState || persistentManifestState.key !== activeSource.manifestUrl) resetPersistentManifest();
@@ -703,10 +735,7 @@ async function ensurePersistentManifest(signal) {
         state.promise = resilience.request(requestUrl, {
             signal, timeout: DIRECTORY_TIMEOUT, cache: 'no-store', body: 'json'
         }).then(index => {
-            if (!index || index.version !== PERSISTENT_MANIFEST_VERSION ||
-                !index.root || typeof index.root !== 'object' ||
-                !index.chunks || typeof index.chunks !== 'object' || Array.isArray(index.chunks) ||
-                !validateManifestRecord(index.root, '')) {
+            if (!manifestRoot(index)) {
                 throw persistentManifestError('The published media index has an unsupported or invalid root record.');
             }
             state.index = index;
@@ -748,10 +777,8 @@ async function loadPersistentChunk(topFolder, signal) {
     if (state.chunks.has(topFolder)) return state.chunks.get(topFolder);
     const promise = (async () => {
         try {
-            const base = new URL('.', activeSource.manifestUrl);
-            const chunkUrl = new URL(descriptor.file, base);
-            if (chunkUrl.origin !== base.origin || !chunkUrl.pathname.startsWith(base.pathname) ||
-                chunkUrl.search || chunkUrl.hash) throw new Error('Unsafe persistent manifest chunk path');
+            const chunkUrl = resolveManifestChunk(descriptor, activeSource.manifestUrl);
+            if (!chunkUrl) throw new Error('Invalid persistent manifest chunk path');
             // Chunk ownership follows the active gallery scan, not an individual
             // album-cover observer that may scroll offscreen during the request.
             const ownerSignal = scanSession?.signal || signal;
@@ -1090,7 +1117,9 @@ function mediaUrlFor(filename, folder = currentFolder) {
 
 function hasNavigationAlbum() {
     const state = window.history?.state;
-    return state?.folderFrameNavigation && state.folderFrameAlbum ===
+    if (!state?.folderFrameNavigation) return false;
+    // Older history entries used the displayed folder for both values.
+    return (state.folderFrameUrlAlbum ?? state.folderFrameAlbum) ===
         (new URL(location.href).searchParams.get('album') ?? '');
 }
 
@@ -1101,9 +1130,11 @@ function updateFolderHistory(folder, mode = 'push', { keepUrl = false } = {}) {
         if (folder) url.searchParams.set('album', folder);
         else url.searchParams.delete('album');
     }
-    // History state survives reloads but does not travel with a copied link.
+    // A session-only change moves the viewer while keeping the original URL.
+    // Back/Forward needs the displayed folder, while Options needs the URL we generated.
     const state = { ...window.history.state, folderFrameAlbum: folder,
-        folderFrameNavigation: !keepUrl || Boolean(hasNavigationAlbum()) };
+        folderFrameNavigation: !keepUrl || hasNavigationAlbum(),
+        folderFrameUrlAlbum: url.searchParams.get('album') ?? '' };
     window.history[mode === 'replace' ? 'replaceState' : 'pushState'](state, '', url);
 }
 
@@ -4431,9 +4462,7 @@ function setupEventListeners() {
     window.FolderFrameOptions?.init({
         browserContext, applyBrowserPreferences, applyDeploymentDefaults,
         onOpen: () => setGridOptionsOpen(false),
-        validManifest: index => index?.version === PERSISTENT_MANIFEST_VERSION &&
-            index.chunks && typeof index.chunks === 'object' && !Array.isArray(index.chunks) &&
-            Boolean(index.root && validateManifestRecord(index.root, ''))
+        validManifest: validManifestForOptions
     });
     window.FolderFrameAbout?.init({
         onOpen() {

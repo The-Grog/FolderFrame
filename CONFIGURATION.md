@@ -397,9 +397,16 @@ Clear the variable in the container settings to use the saved value.
 
 **Libraries** edits existing libraries by ID. Renaming a library changes
 its label. Paths, mounts, worker endpoints and media files stay untouched.
-Manifest-only mode requires an available manifest. Directory listings cannot
-filter videos by length. The threshold remains saved if discovery temporarily
-falls back to a directory listing.
+Before saving **Manifest only**, Options checks the selected library's index,
+including external indexes. Each visible top-level folder must reference a
+chunk on the index's origin, inside its directory and distinct from the index
+itself. Relative, root-relative and absolute URLs work when they resolve there.
+This check does not download the chunks or verify their contents.
+
+The deployment API also checks the local index for mounted libraries. Direct
+API clients must validate external indexes themselves. Directory listings
+cannot filter videos by length. The threshold remains saved if discovery
+temporarily falls back to a directory listing.
 
 Filters, gallery layout, playback preferences and sorting apply on save.
 Reload for saved startup source, album, autoplay, TV mode or controls visibility.

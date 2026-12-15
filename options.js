@@ -317,7 +317,7 @@
             for (const source of preview(remote, edits).config.sources) {
                 if (edits['sources.' + source.id]?.discoveryMode !== 'manifest') continue;
                 try {
-                    if (hooks.validManifest(await request(source.manifestUrl))) continue;
+                    if (hooks.validManifest(await request(source.manifestUrl), source.manifestUrl)) continue;
                 } catch { /* report the affected library below */ }
                 libraryId = source.id;
                 navigate('Libraries', true);

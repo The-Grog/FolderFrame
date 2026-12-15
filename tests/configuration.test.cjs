@@ -2569,14 +2569,77 @@ test('manifest preflight and discovery reject unpaired surrogates but accept val
     const load = () => boot({ config, optionsApi, fetchHandler: async () => ({ ok: true, json: async () => index }) });
     const app = await load();
     assert.ok(app.state().mediaFiles[0].endsWith('photo-%F0%9F%93%B7.jpg'));
-    assert.equal(hooks.validManifest({ ...index, root: { ...root, folders: ['Trip-\ud83d\udcf7'] } }), true);
+    const folder = 'Trip-\ud83d\udcf7';
+    assert.equal(hooks.validManifest({ ...index, root: { ...root, folders: [folder] },
+        chunks: { [folder]: { file: 'library.d/trip.json' } } }, base + 'library.json'), true);
     for (const bad of ['bad\ud800', 'bad\udfff', '\ud800x\udfff']) {
         for (const record of [{ files: [{ path: bad + '.jpg' }] }, { folders: [bad] }]) {
             index.root = { ...root, ...record };
-            assert.equal(hooks.validManifest(index), false);
+            assert.equal(hooks.validManifest(index, base + 'library.json'), false);
             const invalid = await load();
             assert.equal(invalid.get('warning-title').textContent, 'Published Library Unavailable');
         }
+    }
+});
+
+test('Options requires a usable chunk reference per visible top-level folder without fetching chunks', async () => {
+    let hooks;
+    const app = await boot({ optionsApi: { init(value) { hooks = value; } } });
+    const before = app.requests.length;
+    const root = { path: '', folders: ['Trip', 'Family', '@eaDir', '.Trash-1000'], files: [] };
+    const url = 'https://gallery.example/frame/data/library.json';
+    const chunks = { Family: { file: 'library.d/family.json' } };
+    const index = { version: 1, root, chunks };
+    assert.equal(hooks.validManifest(index, url), false);
+    for (const descriptor of [null, [], {}, { file: 42 }, ...[
+        '', ' ', '../outside.json', '%2e%2e/outside.json', 'https://other.example/trip.json', ' //other.example/trip.json',
+        'library.d/', 'trip.json?x', 'trip.json#x', 'bad\ud800.json', 'library.d\\trip.json',
+        '/frame/data-other/trip.json', 'https://gallery.example:8443/frame/data/trip.json',
+        'https://user@gallery.example/frame/data/trip.json', 'bad%2Fname.json', 'bad%5Cname.json', 'bad%.json'
+    ].map(file => ({ file }))]) {
+        chunks.Trip = descriptor;
+        assert.equal(hooks.validManifest(index, url), false, JSON.stringify(descriptor));
+    }
+    chunks.Trip = { file: 'library.d/trip.json' };
+    assert.equal(hooks.validManifest(index, url), true);
+    assert.equal(hooks.validManifest(index, 'https://gallery.example/frame/data/library.d/trip.json'), true);
+    chunks.Trip = { file: '/frame/data/library.d/trip.json' };
+    assert.equal(hooks.validManifest(index, 'https://gallery.example/frame/data/library.d/trip.json'), false);
+    assert.equal(app.requests.length, before);
+});
+
+test('manifest preflight and runtime agree on contained chunk URLs and index aliases', async () => {
+    const config = normalizeConfigCopy({ manifestPath: 'data/library.json', discoveryMode: 'manifest' });
+    const url = new URL('data/library.json', base).href;
+    const allowed = ['library.d/Trip.json', '/frame/data/library.d/Trip.json',
+        'https://example.test:443/frame/data/library.d/Trip.json', 'library.d/../Trip.json', '100%25.json',
+        'https://example.test/frame/data/old/../library.d/Trip.json'];
+    const rejected = ['library.json', './library.json', 'library.d/../library.json', '%6cibrary.json',
+        '/frame/data/library.json', url, 'library.d/%2e%2e/library.json',
+        'https://example.test/frame/data/library.d/../library.json'];
+    for (const prefix of ['', '/frame/data/', '//example.test/frame/data/', 'https://example.test/frame/data/']) {
+        allowed.push(prefix + 'sub//../library.json', prefix + 'sub//%2e%2e/library.json');
+        rejected.push(prefix + 'sub//../../library.json', prefix + 'sub/..//library.json');
+    }
+    rejected.push('///frame/data/trip.json', '////frame/data/trip.json', 'https:///frame/data/trip.json');
+    allowed.push('///example.test/frame/data/trip.json');
+    for (const file of [...allowed, ...rejected]) {
+        let hooks;
+        const index = { version: 1, root: { path: '', files: [], folders: ['Trip'] }, chunks: { Trip: { file } } };
+        const calls = [];
+        const app = await boot({ config, search: '?album=Trip', optionsApi: { init(value) { hooks = value; } },
+            fetchHandler: async request => {
+                calls.push(request);
+                if (request === url) return { ok: true, json: async () => index };
+                return { ok: true, json: async () => ({ version: 1, root: 'Trip', directories: {
+                    Trip: { path: 'Trip', folders: [], files: [{ path: 'Trip/a.jpg' }] }
+                } }) };
+            } });
+        const valid = allowed.includes(file);
+        assert.equal(hooks.validManifest(index, url), valid, file);
+        assert.deepEqual(calls, valid ? [url, new URL(file, url).href] : [url], file);
+        assert.equal(app.state().mediaFiles.length, valid ? 1 : 0, file);
+        if (!valid) assert.equal(app.get('warning-title').textContent, 'Published Library Unavailable');
     }
 });
 
@@ -5492,6 +5555,34 @@ test('session album respects explicit links including the root without navigatin
         assert.equal(app.historyCalls.push.length, 0);
         assert.equal(app.requests.length, before);
     }
+});
+
+test('repeated session album choices keep a generated album URL separate from the displayed folder', async () => {
+    const app = await boot({ search: '?remember=0' });
+    await app.context.navigateToFolder('Trip');
+    const search = app.context.location.search;
+    assert.equal(new URLSearchParams(search).get('album'), 'Trip');
+    const states = [];
+    for (const album of ['New', 'Second', '']) {
+        await applyOptions(app, { album }, false);
+        assert.equal(app.state().currentFolder, album);
+        assert.equal(app.context.location.search, search);
+        assert.equal(Object.hasOwn(app.context.browserContext().overrides, 'album'), false);
+        states.push(app.context.window.history.state);
+    }
+    for (const state of [states[1], states[0], states[1]]) {
+        app.context.window.history.state = state;
+        await app.windowListeners.popstate({ state });
+        assert.equal(app.state().currentFolder, state.folderFrameAlbum);
+        assert.equal(Object.hasOwn(app.context.browserContext().overrides, 'album'), false);
+    }
+    const reload = await boot({ search, historyState: states[1] });
+    assert.equal(reload.state().currentFolder, 'Trip');
+    await applyOptions(reload, { album: 'Third' }, false);
+    assert.equal(reload.state().currentFolder, 'Third');
+    const link = await boot({ search });
+    await applyOptions(link, { album: 'Third' }, false);
+    assert.equal(link.state().currentFolder, 'Trip');
 });
 
 test('session album applies immediately through navigation with no preference write or extra scan', async () => {
