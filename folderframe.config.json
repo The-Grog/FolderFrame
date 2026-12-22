@@ -6,7 +6,8 @@
       "path": "photos/",
       "discoveryMode": "auto",
       "hideLivePhotoCompanions": false,
-      "minVideoDurationSeconds": 0
+      "minVideoDurationSeconds": 0,
+      "maxVideoDurationSeconds": 0
     }
   ],
   "defaults": {

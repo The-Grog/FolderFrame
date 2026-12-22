@@ -654,14 +654,17 @@ function applyManifestAssets(file, { thumbnail, exif, duration }) {
 
 function manifestMediaUrl(path) { return mediaUrlFor(path.split('/').pop(), parentFolder(path)); }
 
-function isShortVideo(metadata) {
-    return metadata?.duration != null && metadata.duration < activeSource.minVideoDurationSeconds;
+function isDurationFilteredVideo(metadata) {
+    const duration = metadata?.duration;
+    return Number.isFinite(duration) && duration > 0 &&
+        ((activeSource.minVideoDurationSeconds > 0 && duration < activeSource.minVideoDurationSeconds) ||
+         (activeSource.maxVideoDurationSeconds > 0 && duration > activeSource.maxVideoDurationSeconds));
 }
 
 function listingFromManifest(record, expectedPath, manifestMetadata, valid = validateManifestRecord(record, expectedPath)) {
     if (!valid) return null;
     const deleted = confirmedDeletions.get(activeSource);
-    const filePaths = [], shortVideos = [];
+    const filePaths = [], durationFilteredVideos = [];
     for (const entry of valid.files) {
         const file = manifestMediaUrl(entry.path);
         if (deleted?.has(file)) continue;
@@ -675,10 +678,10 @@ function listingFromManifest(record, expectedPath, manifestMetadata, valid = val
         };
         manifestMetadata?.set(file, metadata);
         applyManifestAssets(file, metadata);
-        if (isShortVideo(metadata)) shortVideos.push(file);
+        if (isDurationFilteredVideo(metadata)) durationFilteredVideos.push(file);
         else filePaths.push(file);
     }
-    const listing = filterFolderListing(filePaths, [...valid.folders], { shortVideos, manifestMetadata });
+    const listing = filterFolderListing(filePaths, [...valid.folders], { durationFilteredVideos, manifestMetadata });
     const listedFiles = new Set(listing.filePaths);
     for (const file of persistentVideoDurations.keys()) {
         const relative = settingsApi.relativeMediaPath(activeSource, file);
@@ -1090,15 +1093,15 @@ function filterLivePhotoCompanions(filePaths, source, companions) {
     });
 }
 
-function filterFolderListing(filePaths, folderNames, { ignored, shortVideos = [], manifestMetadata } = {}) {
+function filterFolderListing(filePaths, folderNames, { ignored, durationFilteredVideos = [], manifestMetadata } = {}) {
     const companions = [];
     const visible = filterLivePhotoCompanions(filePaths, activeSource, companions);
     const listing = { filePaths: visible, folderNames };
     if (ignored !== undefined) listing.ignored = ignored;
     // Keep only the evidence needed to revisit a pair or explain an empty view.
-    if (shortVideos.length || companions.length) {
+    if (durationFilteredVideos.length || companions.length) {
         listing.filters = {
-            shortVideos,
+            durationFilteredVideos,
             companionCandidates: companions.length ? [...filePaths.filter(isHeicFile), ...companions] : [],
             companionMetadata: manifestMetadata && companions.length
                 ? new Map(companions.map(file => [file, manifestMetadata.get(file)])) : null
@@ -1156,12 +1159,74 @@ let browserPreferences = {};
 let sessionOnly = false;
 let galleryProfile;
 let galleryDirectories = new Map();
+let configurationWarnings = [];
+let durationPreferenceWarning = '';
+// Keep the last observed saved duration overrides separate from session edits.
+let storedDurationPreferences = {};
+let pendingDurationCleanup = null;
+
+function renderConfigurationNotice() {
+    const warnings = [...configurationWarnings, durationPreferenceWarning].filter(Boolean);
+    const notice = $('config-notice');
+    notice.textContent = warnings.join(' ');
+    notice.hidden = !warnings.length;
+}
+
+function showDurationPreferenceWarning(message) {
+    durationPreferenceWarning = message ? message + ' ' + settingsApi.DURATION_RANGE_ERROR : '';
+    if (durationPreferenceWarning) console.warn('FolderFrame settings:', durationPreferenceWarning);
+    renderConfigurationNotice();
+}
+
+function retryDurationPreferenceCleanup() {
+    if (!rememberPreferences || !pendingDurationCleanup || pendingDurationCleanup.key !== preferenceKey) return false;
+    try {
+        // Re-read the saved record and remove only the original values.
+        // Session edits and changes from other tabs belong to their owners.
+        const { key, entries } = pendingDurationCleanup;
+        const stored = JSON.parse(localStorage.getItem(key) || '{}');
+        let changed = false;
+        for (const [name, value] of entries) {
+            if (stored?.[name] !== value) continue;
+            delete stored[name];
+            changed = true;
+        }
+        if (changed) localStorage.setItem(key, JSON.stringify(stored));
+        pendingDurationCleanup = null;
+        showDurationPreferenceWarning(changed ? 'Cleared incompatible duration preferences from this browser.' : '');
+    } catch (error) {
+        sessionOnly = true;
+        showDurationPreferenceWarning('Could not clear incompatible duration preferences from browser storage. ' +
+            'They were cleared for this session but may return after reload until storage is available.');
+        console.warn('Could not clear FolderFrame duration preferences:', error);
+    }
+    return true;
+}
+
+function reconcileDurationPreferences(resolved) {
+    if (resolved.storedDurationPreferences !== null) {
+        storedDurationPreferences = resolved.storedDurationPreferences;
+    }
+    const library = galleryConfig.sources.find(source => source.id === resolved.source.id);
+    // A failed storage probe can make the resolver use the session even
+    // though these original saved overrides still exist on disk.
+    if (rememberPreferences && !settingsApi.validDurationRange({ ...library, ...storedDurationPreferences })) {
+        pendingDurationCleanup = { key: resolved.preferenceKey, entries: Object.entries(storedDurationPreferences) };
+        storedDurationPreferences = {};
+    }
+    if (retryDurationPreferenceCleanup() && durationPreferenceWarning) return;
+    showDurationPreferenceWarning(resolved.discardedDurationPreferences.length
+        ? 'Cleared incompatible duration preferences for this session.' : '');
+}
 
 function savePreferences(changes) {
     Object.assign(browserPreferences, changes);
-    if (!rememberPreferences || sessionOnly || !preferenceKey) return;
+    if (!rememberPreferences || !preferenceKey) return;
+    retryDurationPreferenceCleanup();
+    if (sessionOnly) return;
     try {
         localStorage.setItem(preferenceKey, JSON.stringify(browserPreferences));
+        storedDurationPreferences = settingsApi.durationPreferences(browserPreferences);
     } catch (error) {
         sessionOnly = true;
         console.warn('Could not save FolderFrame preferences:', error);
@@ -1187,11 +1252,20 @@ function browserContext() {
 function applyBrowserPreferences(preferences, persistent) {
     const params = optionsSearch();
     params.set('source', activeSource.id);
+    const defaults = galleryConfig.sources.find(source => source.id === activeSource.id);
+    if (!settingsApi.validDurationRange({ ...defaults, ...preferences })) {
+        throw new Error(settingsApi.DURATION_RANGE_ERROR);
+    }
     const next = settingsApi.resolveSettings(galleryConfig, params, undefined, preferences);
+    if (persistent && (!rememberPreferences || sessionOnly)) {
+        retryDurationPreferenceCleanup();
+        return false;
+    }
     if (persistent) {
         try {
             // An empty object also suppresses pre-config legacy migration after Restore.
             localStorage.setItem(preferenceKey, JSON.stringify(next.preferences));
+            storedDurationPreferences = settingsApi.durationPreferences(next.preferences);
         } catch {
             sessionOnly = true;
             return false;
@@ -1200,6 +1274,7 @@ function applyBrowserPreferences(preferences, persistent) {
     const albumChanged = next.preferences.album !== browserPreferences.album;
     if (persistent && albumChanged) clearNavigationAlbum();
     browserPreferences = next.preferences;
+    reconcileDurationPreferences(next);
     const sessionAlbum = !persistent && albumChanged ? next.settings.album : undefined;
     applyGalleryOptions(next, sessionAlbum);
     return true;
@@ -1220,6 +1295,8 @@ function applyDeploymentDefaults(runtime) {
         keepSession ? browserPreferences : null);
     rememberPreferences = next.settings.rememberPreferences;
     browserPreferences = next.preferences;
+    configurationWarnings = next.warnings;
+    reconcileDurationPreferences(next);
     if (newStartingAlbum) {
         // Navigation also remembers the last folder. Retire only that choice,
         // leaving an independent browser override and all other settings intact.
@@ -1332,12 +1409,9 @@ async function loadConfiguration() {
     selector.value = activeSource.id;
     $('source-control').hidden = galleryConfig.sources.length < 2;
     document.querySelectorAll('.configured-source-path').forEach(element => { element.textContent = activeSource.path; });
-    warnings.push(...resolved.warnings);
-    if (warnings.length) {
-        console.warn('FolderFrame settings:', warnings);
-        $('config-notice').textContent = warnings.join(' ');
-        $('config-notice').hidden = false;
-    }
+    configurationWarnings = [...warnings, ...resolved.warnings];
+    if (configurationWarnings.length) console.warn('FolderFrame settings:', configurationWarnings);
+    reconcileDurationPreferences(resolved);
 }
 
 function updateSortButton(button, labelId, scope, mode, dateSource, missingCount = null) {
@@ -2467,8 +2541,8 @@ function revealFilteredCompanions(files, filterFolders, manifestMetadata) {
 
 function hasFilteredMedia() {
     const deleted = confirmedDeletions.get(activeSource);
-    for (const { shortVideos, companionCandidates } of galleryFilterFolders.values()) {
-        if (shortVideos.some(file => !deleted?.has(file))) return true;
+    for (const { durationFilteredVideos, companionCandidates } of galleryFilterFolders.values()) {
+        if (durationFilteredVideos.some(file => !deleted?.has(file))) return true;
         const candidates = excludeConfirmedDeletions(companionCandidates);
         if (filterLivePhotoCompanions(candidates, activeSource).length < candidates.length) return true;
     }
@@ -2579,22 +2653,22 @@ function recoverFailedSubtrees(previous, result, filterFolders, manifestMetadata
     // The previous visible list and its filter evidence together describe
     // the last known files, including MOVs and clips that can become visible.
     for (const file of previous.files) retain(file);
-    for (const { shortVideos, companionCandidates } of previous.filterFolders.values()) {
-        for (const file of shortVideos) retain(file);
+    for (const { durationFilteredVideos, companionCandidates } of previous.filterFolders.values()) {
+        for (const file of durationFilteredVideos) retain(file);
         for (const file of companionCandidates) retain(file);
     }
     for (const [folder, files] of recovered) {
-        const eligible = [], shortVideos = [];
+        const eligible = [], durationFilteredVideos = [];
         for (const file of files) {
             const metadata = previous.metadata?.get(file);
             if (metadata && manifestMetadata) {
                 manifestMetadata.set(file, metadata);
                 applyManifestAssets(file, metadata);
             }
-            if (isShortVideo(metadata)) shortVideos.push(file);
+            if (isDurationFilteredVideo(metadata)) durationFilteredVideos.push(file);
             else eligible.push(file);
         }
-        const listing = filterFolderListing(eligible, [], { shortVideos, manifestMetadata });
+        const listing = filterFolderListing(eligible, [], { durationFilteredVideos, manifestMetadata });
         if (listing.filters) filterFolders.set(folder, listing.filters);
         for (const file of listing.filePaths) result.files.push(file);
     }
@@ -2750,7 +2824,8 @@ async function loadGallery({ preserveView = true, forceCacheClear = false, silen
         missingFolderRecovery = null;
         updateEmptyGalleryWarning({ failedFolders: result.failedFolders });
         renderBreadcrumb();
-        const durationFallback = usedDirectory && usesPublishedManifest() && activeSource.minVideoDurationSeconds > 0;
+        const durationFallback = usedDirectory && usesPublishedManifest() &&
+            settingsApi.DURATION_KEYS.some(key => activeSource[key] > 0);
         setScanStatus(result.failedFolders.length ? 'Scan incomplete — some folders unavailable' :
             durationFallback ? 'Directory fallback · Videos without durations remain visible' :
             (usedManifest ? 'Using published library' :

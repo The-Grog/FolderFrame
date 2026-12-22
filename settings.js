@@ -16,7 +16,9 @@
     const SAVED_KEYS = ['album', 'view', 'sort', 'folderSort', 'interval', 'imageMode', 'shuffle', 'autoRefresh', 'gridDensity',
         'refreshInterval', 'showFilenames', 'showButtonLabels', 'showDownloadButton', 'showCopyButton',
         'showExifPanel', 'showGps', 'videoTranscodeFallback'];
-    const FILTER_KEYS = ['hideLivePhotoCompanions', 'minVideoDurationSeconds'];
+    const DURATION_KEYS = ['minVideoDurationSeconds', 'maxVideoDurationSeconds'];
+    const FILTER_KEYS = ['hideLivePhotoCompanions', ...DURATION_KEYS];
+    const DURATION_RANGE_ERROR = 'Minimum video length must not exceed maximum video length when both are enabled.';
     const INTERVALS = [3, 5, 10, 15, 30, 60, 300, 900, 3600];
 
     function object(value) {
@@ -63,6 +65,16 @@
             result[key] = item;
         }
         return result;
+    }
+
+    function durationPreferences(preferences) {
+        return Object.fromEntries(DURATION_KEYS.filter(key => Object.hasOwn(preferences, key))
+            .map(key => [key, preferences[key]]));
+    }
+
+    function validDurationRange({ minVideoDurationSeconds = 0, maxVideoDurationSeconds = 0 }) {
+        return !minVideoDurationSeconds || !maxVideoDurationSeconds ||
+            minVideoDurationSeconds <= maxVideoDurationSeconds;
     }
 
     function normalizeConfig(raw, pageUrl) {
@@ -133,10 +145,15 @@
             if (entry.hideLivePhotoCompanions !== undefined && typeof entry.hideLivePhotoCompanions !== 'boolean') {
                 throw new Error('hideLivePhotoCompanions must be true or false');
             }
-            const minVideoDurationSeconds = entry.minVideoDurationSeconds === undefined ? 0 : entry.minVideoDurationSeconds;
-            if (!Number.isFinite(minVideoDurationSeconds) || minVideoDurationSeconds < 0) {
-                throw new Error('minVideoDurationSeconds must be a finite, nonnegative number');
+            const durations = {};
+            for (const key of DURATION_KEYS) {
+                const value = entry[key] === undefined ? 0 : entry[key];
+                if (!Number.isFinite(value) || value < 0) {
+                    throw new Error(`${key} must be a finite, nonnegative number`);
+                }
+                durations[key] = value;
             }
+            if (!validDurationRange(durations)) throw new Error(DURATION_RANGE_ERROR);
             const discoveryMode = entry.discoveryMode === undefined ? 'auto' : entry.discoveryMode;
             if (!['auto', 'directory', 'manifest'].includes(discoveryMode)) {
                 throw new Error('discoveryMode must be auto, directory, or manifest');
@@ -151,7 +168,7 @@
                 workerStatusPath: entry.workerStatusPath || null, workerStatusUrl: workerStatusUrl?.href || null,
                 refreshPath: entry.refreshPath || null, refreshUrl: refreshUrl?.href || null,
                 scanCache: entry.scanCache === true, discoveryMode,
-                hideLivePhotoCompanions: entry.hideLivePhotoCompanions === true, minVideoDurationSeconds };
+                hideLivePhotoCompanions: entry.hideLivePhotoCompanions === true, ...durations };
         });
         return {
             baseUrl, sources,
@@ -199,10 +216,11 @@
             if (typeof saved.hideLivePhotoCompanions !== 'boolean') throw new Error('Invalid companion preference');
             result.hideLivePhotoCompanions = saved.hideLivePhotoCompanions;
         }
-        if ('minVideoDurationSeconds' in saved) {
-            const duration = saved.minVideoDurationSeconds;
+        for (const key of DURATION_KEYS) {
+            if (!(key in saved)) continue;
+            const duration = saved[key];
             if (!Number.isFinite(duration) || duration < 0) throw new Error('Invalid duration preference');
-            result.minVideoDurationSeconds = duration;
+            result[key] = duration;
         }
         return result;
     }
@@ -228,6 +246,7 @@
         const remember = overrides.rememberPreferences ?? settings.rememberPreferences;
         const preferenceKey = `folderframe.preferences:${config.baseUrl}:${profile}:${source.id}:${source.url}`;
         let preferences = {};
+        let storedDurationPreferences = null;
         if (session) {
             preferences = validatePreferences(session, config.sources);
         } else if (remember) {
@@ -244,14 +263,27 @@
                     }
                 }
                 if (raw) preferences = validatePreferences(JSON.parse(raw), config.sources);
+                // Record the saved values before range validation removes any.
+                storedDurationPreferences = durationPreferences(preferences);
             } catch (error) { warnings.push(`Could not load saved preferences: ${error.message}`); }
+        }
+        // Deployment defaults may have changed since these overrides were saved.
+        // Fall back to the valid library range while retaining unrelated preferences.
+        const discardedDurationPreferences = [];
+        if (!validDurationRange({ ...source, ...preferences })) {
+            for (const key of DURATION_KEYS) {
+                if (!Object.hasOwn(preferences, key)) continue;
+                discardedDurationPreferences.push([key, preferences[key]]);
+                delete preferences[key];
+            }
         }
         for (const [key, value] of Object.entries(preferences)) {
             if (FILTER_KEYS.includes(key)) source[key] = value;
             else settings[key] = value;
         }
         settings = applyLayer(settings, overrides);
-        return { settings, profile, source, preferenceKey, preferences, overrides, warnings };
+        return { settings, profile, source, preferenceKey, preferences, overrides, warnings,
+            discardedDurationPreferences, storedDurationPreferences };
     }
 
     function directoryUrl(source, folder = '') {
@@ -297,7 +329,7 @@
     }
 
     const api = { normalizeConfig, resolveSettings, validateSettings, validatePreferences, directoryUrl, mediaUrl,
-        relativeMediaPath, listingEntry, thumbnailUrl, SORT_MODES, INTERVALS, SAVED_KEYS, FILTER_KEYS };
+        relativeMediaPath, listingEntry, thumbnailUrl, SORT_MODES, INTERVALS, SAVED_KEYS, FILTER_KEYS, DURATION_KEYS, durationPreferences, validDurationRange, DURATION_RANGE_ERROR };
     if (typeof module !== 'undefined' && module.exports) module.exports = api;
     else root.FolderFrameSettings = api;
 })(typeof globalThis !== 'undefined' ? globalThis : this);

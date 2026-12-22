@@ -8,7 +8,8 @@
     const orders = [['filename', 'Name (#–Z)'], ['filename-desc', 'Name (Z–#)'], ['oldest', 'Oldest first'], ['newest', 'Newest first']];
     const filters = [
         ['hideLivePhotoCompanions', 'Hide Live Photo companions', onOff, 'Hide MOVs paired with a HEIC or HEIF in this folder.'],
-        ['minVideoDurationSeconds', 'Minimum video length (seconds)', 'number', 'Hides videos shorter than this when the manifest includes a duration. Unknown lengths stay visible. Zero disables this filter.']
+        ['minVideoDurationSeconds', 'Minimum video length (seconds)', 'number', 'Hides videos shorter than this when the manifest includes a duration. Unknown lengths stay visible. Zero disables this filter.'],
+        ['maxVideoDurationSeconds', 'Maximum video length (seconds)', 'number', 'Hides videos longer than this when the manifest includes a duration. Unknown lengths stay visible. Zero disables this filter.']
     ];
     const sections = {
         Libraries: [
@@ -99,11 +100,31 @@
         const endpoint = './folderframe-api/config';
         let context, local, remote, edits, libraryId, section, deployment, busy, returnFocus;
         let generation = 0;
-        const localDirty = () => Object.keys({ ...local, ...context.preferences })
-            .some(key => local[key] !== context.preferences[key]);
+        const changedBrowserKeys = () => Object.keys({ ...local, ...context.preferences })
+            .filter(key => local[key] !== context.preferences[key]);
+        const localDirty = () => changedBrowserKeys().length > 0;
         const remoteDirty = () => Object.keys(edits).length > 0;
         const dirty = () => localDirty() || remoteDirty();
-        const valid = () => !dialog.querySelector('[aria-invalid=true]');
+        const invalidRange = () => {
+            if (!deployment) return !api.validDurationRange({ ...context.source, ...local });
+            return remote.runtime.sources.some(source => {
+                const changes = edits['sources.' + source.id] || {};
+                const range = { ...source };
+                for (const key of api.DURATION_KEYS) {
+                    if (Object.hasOwn(changes, key)) range[key] = changes[key] ?? 0;
+                }
+                return !api.validDurationRange(range);
+            });
+        };
+        const valid = () => !dialog.querySelector('[aria-invalid=true]') && !invalidRange();
+        function focusInvalid() {
+            const group = deployment ? 'sources.' + libraryId : 'browser';
+            const [minimum, maximum] = api.DURATION_KEYS;
+            const key = !deployment && Object.hasOwn(local, minimum) && !Object.hasOwn(local, maximum)
+                ? minimum : maximum;
+            (dialog.querySelector('[aria-invalid=true]') ||
+                document.getElementById('option-' + group + '-' + key))?.focus();
+        }
         function change(group, key, value) {
             if (!deployment) {
                 if (value === undefined) delete local[key];
@@ -119,6 +140,7 @@
             save.textContent = deployment ? 'Save as deployment defaults' :
                 context.sessionOnly ? 'Apply for this session' : 'Save to this browser';
             save.disabled = busy || !valid() || !(deployment ? remoteDirty() : localDirty());
+            if (invalidRange()) status.textContent = api.DURATION_RANGE_ERROR;
             byId('restore').hidden = deployment;
             byId('restore').disabled = !Object.keys(local).length;
             byId('browser').setAttribute('aria-pressed', String(!deployment));
@@ -148,7 +170,7 @@
             reset.setAttribute('aria-label', 'Use default for ' + name + ' · ' + label);
             const refresh = () => {
                 if (!valid()) {
-                    dialog.querySelector('[aria-invalid=true]').focus();
+                    focusInvalid();
                     return;
                 }
                 render();
@@ -182,6 +204,13 @@
                 reset.hidden = inherited || managed || key === 'label';
                 reset.onclick = () => {
                     input.removeAttribute('aria-invalid');
+                    if (api.DURATION_KEYS.includes(key)) {
+                        input.value = '';
+                        hint.className = '';
+                        hint.textContent = '';
+                        reset.hidden = true;
+                        if (deployment) input.placeholder = 'Built-in · 0';
+                    }
                     change(group, key, undefined);
                     refresh();
                 };
@@ -190,7 +219,7 @@
                     try {
                         if (key === 'label') {
                             if (!value.trim() || /[\x00-\x1f]/.test(value)) throw new Error('Enter a display name.');
-                        } else if (key === 'minVideoDurationSeconds') {
+                        } else if (api.DURATION_KEYS.includes(key)) {
                             if (!Number.isFinite(value) || value < 0) throw new Error('Enter zero or more seconds.');
                         } else api.validateSettings({ [key]: value }, model.config.sources);
                         input.removeAttribute('aria-invalid');
@@ -242,7 +271,7 @@
                     'Changes apply to this library and profile in this browser.'];
             if (libraries && (source.discoveryMode === 'directory' || !source.manifestUrl ||
                 (!deployment && context.discovery === 'directory'))) {
-                summary.push('Directory listings have no durations. The length filter needs a manifest with video durations.');
+                summary.push('Directory listings have no durations. The length filters need a manifest with video durations.');
             }
             byId('summary').textContent = summary.join(' ');
             const matrix = element('div', null, 'options-matrix');
@@ -303,14 +332,23 @@
 
         function navigate(next, global) {
             if (!valid()) {
+                // A range can become invalid while another scope is open.
+                // Keep the draft and make the fields reachable.
+                if (!deployment && section !== 'Libraries' && invalidRange() &&
+                    !dialog.querySelector('[aria-invalid=true]')) {
+                    section = 'Libraries';
+                    render();
+                    content.scrollTop = 0;
+                }
                 picker.value = section;
-                dialog.querySelector('[aria-invalid=true]').focus();
+                focusInvalid();
                 return;
             }
-            section = next;
             deployment = global;
+            section = !deployment && invalidRange() ? 'Libraries' : next;
             render();
             content.scrollTop = 0;
+            if (!valid()) focusInvalid();
         }
 
         async function checkManifest() {
@@ -352,12 +390,18 @@
                 api.normalizeConfig(saved.runtime, location.href);
                 remote = saved;
                 edits = {};
-                const keepLocal = localDirty();
+                // Rebase only explicit draft edits onto the new preference record.
+                // Saved overrides may have been cleared by the new defaults.
+                const browserEdits = changedBrowserKeys().map(key => [key, local[key]]);
                 hooks.applyDeploymentDefaults(saved.runtime);
                 context = hooks.browserContext();
-                if (!keepLocal) local = { ...context.preferences };
+                local = { ...context.preferences };
+                for (const [key, value] of browserEdits) {
+                    if (value === undefined) delete local[key];
+                    else local[key] = value;
+                }
                 render();
-                status.textContent = 'Defaults saved. Reload for startup changes.' + (keepLocal ? ' Browser edits are unsaved.' : '');
+                status.textContent = 'Defaults saved. Reload for startup changes.' + (localDirty() ? ' Browser edits are unsaved.' : '');
                 reload.hidden = false;
             } catch (error) {
                 const messages = {

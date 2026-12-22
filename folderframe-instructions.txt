@@ -343,7 +343,10 @@ environments may play the clip; Chrome, Firefox, and some Windows systems may
 show a specific unsupported Live Photo motion message. Open original or use
 the matching still image in that case. Set "hideLivePhotoCompanions": true on a
 source to hide separate .mov clips when a same-stem .heic or .heif exists in the
-same folder. See CONFIGURATION.md for both optional source media filters.
+same folder. Set minVideoDurationSeconds and maxVideoDurationSeconds to filter
+known manifest durations below or above inclusive boundaries. Zero disables
+either boundary. Videos with unknown durations stay visible. See
+CONFIGURATION.md for the optional source media filters and live Gallery Options.
 
 HEIC conversion happens in the viewer only; grid tiles and covers use generated
 thumbnails or placeholders. Videos always try the original first. Official

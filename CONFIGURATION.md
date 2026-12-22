@@ -135,8 +135,8 @@ source root and retains the profile and other explicit URL options.
 
 ### Optional media filters
 
-Set either option independently on an entry in `folderframe.config.json` under
-`sources`. Omit both to keep all supported media visible.
+Set these options independently on an entry in `folderframe.config.json` under
+`sources`. Omit them to keep all supported media visible.
 
 ```json
 {
@@ -145,7 +145,8 @@ Set either option independently on an entry in `folderframe.config.json` under
   "path": "family-photos/",
   "manifestPath": "family-data/library.json",
   "hideLivePhotoCompanions": true,
-  "minVideoDurationSeconds": 5.25
+  "minVideoDurationSeconds": 5.25,
+  "maxVideoDurationSeconds": 120
 }
 ```
 
@@ -153,18 +154,26 @@ Set either option independently on an entry in `folderframe.config.json` under
   `.mov` when a `.heic` or `.heif` with the same filename stem exists in that
   folder. Matching is case-insensitive. The still stays visible, as do
   standalone MOVs and MOVs that match a still only in another folder.
-- `minVideoDurationSeconds` defaults to `0`, which disables the filter. A
-  positive threshold hides videos with a known manifest duration strictly
-  below it. Fractions are supported, so at `5.25` seconds a `5.24`-second video
-  is hidden and a `5.25`-second video stays visible. Missing or invalid durations
-  leave videos visible.
+- `minVideoDurationSeconds` and `maxVideoDurationSeconds` each default to `0`,
+  which disables that boundary. A positive minimum hides videos strictly below
+  it, and a positive maximum hides videos strictly above it. Both accept finite,
+  nonnegative numbers, including fractions. Enable both to keep an inclusive
+  range, such as 5.25 through 120 seconds. The minimum must not exceed the
+  maximum when both are enabled. The filters use the raw manifest duration,
+  before badge rounding. Missing or invalid durations leave videos visible.
 
 Directory listings provide filenames, so they can match Live Photo companions.
 They do not provide video durations. Duration filtering uses the current
 published manifest and leaves videos visible when discovery falls back to a
-directory listing. Reload the page after editing the settings. Both filters
+directory listing. Change any filter live in **Gallery options → Edit
+configuration → Libraries**, either for this browser/session or as deployment
+defaults when enabled. Use default restores the inherited value. All filters
 affect album covers and counts, gallery tiles, and slideshow and Shuffle
-playback.
+playback. Reload after manually editing the JSON. If changed deployment defaults
+conflict with saved browser duration overrides, the gallery clears the incompatible
+duration overrides, uses the deployment range and retains unrelated browser
+preferences. If storage is unavailable, it clears the overrides for the session
+and retries the saved-value cleanup on later preference changes.
 
 ### Optional generated thumbnails
 
@@ -346,7 +355,7 @@ Precedence, from lowest to highest:
 
 Saved preferences include album, sort, interval, image sizing, view mode, shuffle,
 Auto Refresh and its interval, grid density, filename and button visibility,
-Photo Info, GPS, compatible playback and both media filters. They are isolated by app location, profile, source
+Photo Info, GPS, compatible playback and all media filters. They are isolated by app location, profile, source
 ID, and source URL. Slideshow play/pause itself is not saved: `autoplay`
 controls startup. Source selection is represented by the URL, not saved as a
 global preference. Legacy preferences are imported only for the original
@@ -405,7 +414,7 @@ This check does not download the chunks or verify their contents.
 
 The deployment API also checks the local index for mounted libraries. Direct
 API clients must validate external indexes themselves. Directory listings
-cannot filter videos by length. The threshold remains saved if discovery
+cannot filter videos by length. The thresholds remain saved if discovery
 temporarily falls back to a directory listing.
 
 Filters, gallery layout, playback preferences and sorting apply on save.

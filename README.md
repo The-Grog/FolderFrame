@@ -229,7 +229,8 @@ manifest, then directory listings), `"directory"` (never request a manifest), or
 manifest mode is intended for static hosts and ignores `scanCache`.
 
 Each source can also opt in to hiding matching Live Photo `.mov` companions or
-videos shorter than a known manifest duration. See the [media filter settings](CONFIGURATION.md#optional-media-filters).
+videos outside optional minimum and maximum lengths when manifest durations are
+known. See the [media filter settings](CONFIGURATION.md#optional-media-filters).
 
 Deployments that publicly serve the worker's JSON status can also set an
 optional per-source `workerStatusPath`, for example

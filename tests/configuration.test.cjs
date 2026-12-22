@@ -2099,16 +2099,47 @@ test('media filters default off, validate their types, and are scoped to each so
     ] }).sources;
     assert.equal(family.hideLivePhotoCompanions, true);
     assert.equal(family.minVideoDurationSeconds, 5.25);
+    assert.equal(family.maxVideoDurationSeconds, 0);
     assert.equal(archive.hideLivePhotoCompanions, false);
     assert.equal(archive.minVideoDurationSeconds, 0);
+    assert.equal(archive.maxVideoDurationSeconds, 0);
     assert.equal(normalize(shipped).sources[0].hideLivePhotoCompanions, false);
     assert.equal(normalize(shipped).sources[0].minVideoDurationSeconds, 0);
     for (const value of [null, 'true', 1]) {
         assert.throws(() => normalize(normalizeConfigCopy({ hideLivePhotoCompanions: value })), /hideLivePhotoCompanions/);
     }
     for (const value of [null, '5', true, -1, Infinity, NaN]) {
-        assert.throws(() => normalize(normalizeConfigCopy({ minVideoDurationSeconds: value })), /minVideoDurationSeconds/);
+        for (const key of api.DURATION_KEYS) {
+            assert.throws(() => normalize(normalizeConfigCopy({ [key]: value })), new RegExp(key));
+        }
     }
+});
+
+test('minimum and maximum manifest durations use raw inclusive boundaries independently', async () => {
+    const files = [
+        { path: 'below.mp4', duration: 4.99 }, { path: 'minimum.mp4', duration: 5 },
+        { path: 'middle.mp4', duration: 60 }, { path: 'maximum.mp4', duration: 120 },
+        { path: 'above.mp4', duration: 120.01 }, { path: 'unknown.mp4' },
+        { path: 'invalid.mp4', duration: '130' }, { path: 'negative.mp4', duration: -1 },
+        { path: 'zero.mp4', duration: 0 }, { path: 'photo.jpg', duration: 1000 }
+    ];
+    for (const [minVideoDurationSeconds, maxVideoDurationSeconds, hidden] of [
+        [0, 0, []], [5, 0, ['below.mp4']], [0, 120, ['above.mp4']],
+        [5, 120, ['below.mp4', 'above.mp4']],
+        [4.99, 120.01, []], [5, 5, ['below.mp4', 'middle.mp4', 'maximum.mp4', 'above.mp4']],
+        [5.01, 119.99, ['below.mp4', 'minimum.mp4', 'maximum.mp4', 'above.mp4']]
+    ]) {
+        const config = normalizeConfigCopy({ manifestPath: 'library.json', discoveryMode: 'manifest',
+            minVideoDurationSeconds, maxVideoDurationSeconds });
+        const app = await boot({ config, search: '?view=all', fetchHandler: async () => ({
+            ok: true, json: async () => ({ version: 1, root: { path: '', folders: [], files }, chunks: {} })
+        }) });
+        const visible = Array.from(app.state().mediaFiles, file => file.split('/').pop()).sort();
+        assert.deepEqual(visible, files.map(file => file.path).filter(name => !hidden.includes(name)).sort());
+        assert.equal(app.requests.some(url => url.includes('/photos/')), false);
+    }
+    assert.throws(() => normalize(normalizeConfigCopy({ minVideoDurationSeconds: 5, maxVideoDurationSeconds: 4.99 })),
+        /Minimum video length must not exceed maximum/);
 });
 
 test('manifest discovery applies the two media filters independently and together', async () => {
@@ -2243,10 +2274,12 @@ test('startup repairs a malformed percent escape in one cached directory listing
 
 test('filtered album counts, covers, and progressive All Pics share the visible listing', async () => {
     const config = normalizeConfigCopy({ manifestPath: 'library.json', thumbnailPath: 'thumbs/', discoveryMode: 'manifest',
-        hideLivePhotoCompanions: true, minVideoDurationSeconds: 5.25 });
-    const root = { path: '', folders: ['Album'], files: [{ path: 'root.jpg' }, { path: 'root-short.mp4', duration: 5.24 }] };
+        hideLivePhotoCompanions: true, minVideoDurationSeconds: 5.25, maxVideoDurationSeconds: 120 });
+    const root = { path: '', folders: ['Album'], files: [{ path: 'root.jpg' },
+        { path: 'root-short.mp4', duration: 5.24 }, { path: 'root-long.mp4', duration: 120.01 }] };
     const index = { version: 1, root, chunks: { Album: { file: 'chunks/album.json' } } };
     const files = [
+        { path: 'Album/0.mp4', duration: 120.01, thumbnailPath: 'Album/0.mp4.webp' },
         { path: 'Album/1.mp4', duration: 5.24, thumbnailPath: 'Album/1.mp4.webp' },
         { path: 'Album/2.MOV', duration: 6, thumbnailPath: 'Album/2.MOV.webp' },
         { path: 'Album/2.heic', thumbnailPath: 'Album/2.heic.webp' }
@@ -2277,9 +2310,9 @@ test('filtered album counts, covers, and progressive All Pics share the visible 
 
 test('confirmed deletion of a Live Photo still reveals its eligible MOV in the viewer', async () => {
     for (const [status, duration, anotherStill] of [[404, 8, false], [410, 8, false], [404, 2, false],
-        [404, 8, true], [503, 8, false]]) {
+        [404, 8, true], [503, 8, false], [404, 120, false], [410, 120.01, false]]) {
         const config = normalizeConfigCopy({ manifestPath: 'library.json', discoveryMode: 'manifest',
-            hideLivePhotoCompanions: true, minVideoDurationSeconds: 5 });
+            hideLivePhotoCompanions: true, minVideoDurationSeconds: 5, maxVideoDurationSeconds: 120 });
         const root = { path: '', folders: [], files: [
             { path: 'A.HEIC' }, { path: 'A.MOV', duration }, ...(anotherStill ? [{ path: 'a.heif' }] : [])
         ] };
@@ -2293,16 +2326,16 @@ test('confirmed deletion of a Live Photo still reveals its eligible MOV in the v
         assert.deepEqual(names(), anotherStill ? ['A.HEIC', 'a.heif'] : ['A.HEIC']);
         await app.get('gallery-image').onerror();
 
-        const reveals = status !== 503 && duration >= 5 && !anotherStill;
+        const reveals = status !== 503 && duration >= 5 && duration <= 120 && !anotherStill;
         assert.deepEqual(names(), reveals ? ['A.MOV'] : status === 503 ? ['A.HEIC'] : anotherStill ? ['a.heif'] : []);
         assert.equal(app.state().slideshowPlaying, reveals || anotherStill || status === 503);
         if (reveals) {
             assert.match(app.get('gallery-video').src, /\/A\.MOV$/);
             assert.equal(app.state().isGridViewActive, false);
-            assert.equal(vm.runInContext('persistentVideoDurations.get(mediaUrlFor("A.MOV"))', app.context), 8);
+            assert.equal(vm.runInContext('persistentVideoDurations.get(mediaUrlFor("A.MOV"))', app.context), duration);
             assert.deepEqual(Array.from(vm.runInContext('shuffleHistory', app.context), url => url.split('/').pop()), ['A.MOV']);
         }
-        if (duration < 5) assert.equal(app.get('warning-message').textContent, 'No media matches this source’s filters.');
+        if (duration < 5 || duration > 120) assert.equal(app.get('warning-message').textContent, 'No media matches this source’s filters.');
         if (status === 503) assert.equal(app.get('video-error-overlay').style.display, 'flex');
         assert.deepEqual(requests, ['/frame/library.json', '/frame/photos/A.HEIC']);
     }
@@ -5009,7 +5042,7 @@ test('legacy video tiles retain browser previews and detached posters cannot sta
 });
 
 async function boot({ search = '', config = shipped, configFailure = false, storageBlocked = false,
-    empty = false, initialStorage = new Map(), fetchHandler = null, mobile = false, trackIntervals = false, aboutApi = null,
+    storageWriteBlocked = false, empty = false, initialStorage = new Map(), fetchHandler = null, mobile = false, trackIntervals = false, aboutApi = null,
     mediaEntries = ['photo.jpg'], videoPlay = null, historyState = null, optionsApi = null } = {}) {
     class Element {
         constructor() { this.style = {}; this.children = []; this.listeners = {}; this.dataset = {}; this.hidden = false; this._innerHTML = ''; this.classList = { add() {}, remove() {}, toggle() {} }; }
@@ -5112,7 +5145,7 @@ async function boot({ search = '', config = shipped, configFailure = false, stor
             addEventListener(name, fn) { documentListeners[name] = fn; }, body: new Element(), documentElement, hidden: false },
         location: { href: base + search, search, assign(url) { this.assigned = url; } },
         localStorage: { removeItem(key) { saved.delete(key); }, getItem(key) { if (storageBlocked) throw new Error('Blocked'); return saved.get(key) || null; },
-            setItem(key, value) { if (storageBlocked) throw new Error('Blocked'); saved.set(key, value); } },
+            setItem(key, value) { if (storageBlocked || storageWriteBlocked) throw new Error('Blocked'); saved.set(key, value); } },
         fetch: async (url, options = {}) => {
             requests.push(url);
             if (url === './folderframe.config.json') return { ok: !configFailure, status: configFailure ? 404 : 200, json: async () => config };
@@ -5441,6 +5474,156 @@ test('options apply only to the session with disabled or unavailable storage, an
     assert.equal(app.context.browserContext().sessionOnly, true);
 });
 
+test('maximum duration preferences inherit per library, persist, and tolerate changed defaults', async () => {
+    const config = normalizeConfigCopy({ manifestPath: 'library.json', minVideoDurationSeconds: 5,
+        maxVideoDurationSeconds: 120 });
+    config.sources.push({ id: 'archive', label: 'Archive', path: 'archive/', maxVideoDurationSeconds: 60 });
+    const index = { version: 1, root: { path: '', folders: [], files: [
+        { path: 'short.mp4', duration: 6.5 }, { path: 'long.mp4', duration: 20 }
+    ] }, chunks: {} };
+    const fetchHandler = async () => ({ ok: true, json: async () => index });
+    const app = await boot({ config, fetchHandler });
+    const key = vm.runInContext('preferenceKey', app.context);
+    await applyOptions(app, { maxVideoDurationSeconds: 6.5, interval: 10 });
+    assert.deepEqual(Array.from(app.state().mediaFiles, file => file.split('/').pop()), ['short.mp4']);
+    assert.equal(JSON.parse(app.saved.get(key)).maxVideoDurationSeconds, 6.5);
+    await assert.rejects(applyOptions(app, { maxVideoDurationSeconds: 4.99 }), /Minimum video length/);
+    assert.equal(JSON.parse(app.saved.get(key)).maxVideoDurationSeconds, 6.5);
+    const reload = await boot({ config, fetchHandler, initialStorage: app.saved });
+    assert.equal(reload.state().mediaFiles.length, 1);
+    const normalized = normalize(config);
+    assert.equal(api.resolveSettings(normalized, '?source=archive', k => app.saved.get(k)).source.maxVideoDurationSeconds, 60);
+    const session = await boot({ config, search: '?remember=0', fetchHandler });
+    await applyOptions(session, { maxVideoDurationSeconds: 6.5 }, false);
+    assert.equal(session.state().mediaFiles.length, 1);
+    assert.equal(session.saved.has(key), false);
+    await applyOptions(session, {}, false);
+    assert.equal(session.state().mediaFiles.length, 2);
+    const changed = normalizeConfigCopy({ manifestPath: 'library.json', minVideoDurationSeconds: 8,
+        maxVideoDurationSeconds: 120 });
+    changed.sources.push(config.sources[1]);
+    const load = app.context.loadGallery;
+    let pending;
+    app.context.loadGallery = options => { pending = load(options); return pending; };
+    app.get('select-source').options = [];
+    app.context.applyDeploymentDefaults(changed);
+    await pending;
+    assert.deepEqual(Array.from(app.state().mediaFiles, file => file.split('/').pop()), ['long.mp4']);
+    assert.equal(app.context.browserContext().preferences.maxVideoDurationSeconds, undefined);
+    assert.equal(app.state().slideshowInterval, 10);
+    assert.deepEqual(JSON.parse(app.saved.get(key)), { interval: 10 });
+    assert.match(app.get('config-notice').textContent, /Cleared incompatible duration preferences/);
+    app.context.loadGallery = load;
+    const recovered = await boot({ config: changed, fetchHandler, initialStorage: app.saved });
+    assert.deepEqual(Array.from(recovered.state().mediaFiles, file => file.split('/').pop()), ['long.mp4']);
+    assert.equal(recovered.state().slideshowInterval, 10);
+    assert.equal(recovered.context.browserContext().preferences.maxVideoDurationSeconds, undefined);
+    assert.equal(recovered.get('config-notice').hidden, true);
+    await applyOptions(recovered, { minVideoDurationSeconds: 0, maxVideoDurationSeconds: 0 });
+    assert.equal(recovered.state().mediaFiles.length, 2);
+});
+
+async function applyDeploymentOptions(app, config) {
+    const load = app.context.loadGallery;
+    let pending;
+    app.context.loadGallery = options => { pending = load(options); return pending; };
+    try {
+        app.get('select-source').options = [];
+        app.context.applyDeploymentDefaults(config);
+        await pending;
+    } finally { app.context.loadGallery = load; }
+}
+
+test('incompatible duration preferences are durably cleared at startup and during deployment updates', async () => {
+    for (const [draft, value, restriction, limit] of [
+        ['maxVideoDurationSeconds', 30, 'minVideoDurationSeconds', 60],
+        ['minVideoDurationSeconds', 60, 'maxVideoDurationSeconds', 30]
+    ]) {
+        const config = normalizeConfigCopy({});
+        config.sources.push({ id: 'archive', label: 'Archive', path: 'archive/' });
+        config.embed = { ...config.embed, rememberPreferences: true };
+        const normalized = normalize(config);
+        const key = api.resolveSettings(normalized, '').preferenceKey;
+        const archiveKey = api.resolveSettings(normalized, '?source=archive').preferenceKey;
+        const embedKey = api.resolveSettings(normalized, '?profile=embed').preferenceKey;
+        const original = { [draft]: value, interval: 10 };
+        const seed = new Map([[key, JSON.stringify(original)], [archiveKey, JSON.stringify(original)],
+            [embedKey, JSON.stringify(original)]]);
+        const changed = JSON.parse(JSON.stringify(config));
+        changed.sources[0][restriction] = limit;
+
+        // The resolver reports the discard without mutating its input or storage.
+        const resolved = api.resolveSettings(normalize(changed), '', k => seed.get(k));
+        assert.deepEqual(resolved.discardedDurationPreferences, [[draft, value]]);
+        assert.deepEqual(resolved.storedDurationPreferences, { [draft]: value });
+        assert.equal(api.resolveSettings(normalize(changed), '?remember=0', k => seed.get(k)).storedDurationPreferences, null);
+        assert.equal(api.resolveSettings(normalize(changed), '', undefined, original).storedDurationPreferences, null);
+        assert.deepEqual(resolved.preferences, { interval: 10 });
+        assert.deepEqual(JSON.parse(seed.get(key)), original);
+
+        for (const startup of [true, false]) {
+            const app = await boot({ config: startup ? changed : config, initialStorage: seed, search: '?sort=invalid' });
+            if (!startup) await applyDeploymentOptions(app, changed);
+            assert.deepEqual(JSON.parse(app.saved.get(key)), { interval: 10 });
+            assert.equal(app.saved.get(archiveKey), seed.get(archiveKey));
+            assert.equal(app.saved.get(embedKey), seed.get(embedKey));
+            assert.match(app.get('config-notice').textContent, /Cleared incompatible duration preferences/);
+            assert.equal(app.get('config-notice').hidden, false);
+            assert.equal(vm.runInContext('activeSource.' + draft, app.context), 0);
+            assert.equal(app.state().slideshowInterval, 10);
+
+            // A subsequent load or deployment edit cannot revive the removed bound.
+            const reloaded = await boot({ config, initialStorage: app.saved });
+            assert.equal(vm.runInContext('activeSource.' + draft, reloaded.context), 0);
+            assert.equal(reloaded.get('config-notice').hidden, true);
+            await applyDeploymentOptions(app, config);
+            assert.equal(vm.runInContext('activeSource.' + draft, app.context), 0);
+            assert.doesNotMatch(app.get('config-notice').textContent, /incompatible duration preferences/);
+            assert.match(app.get('config-notice').textContent, /Ignored URL option/);
+            assert.deepEqual(JSON.parse(app.saved.get(key)), { interval: 10 });
+        }
+
+        const session = await boot({ config, search: '?remember=0', initialStorage: seed });
+        await applyOptions(session, original, false);
+        await applyDeploymentOptions(session, changed);
+        assert.equal(vm.runInContext('activeSource.' + draft, session.context), 0);
+        assert.match(session.get('config-notice').textContent, /Cleared incompatible duration preferences for this session/);
+        assert.deepEqual(JSON.parse(session.saved.get(key)), original, 'remember=0 leaves saved choices alone');
+        await applyDeploymentOptions(session, config);
+        assert.equal(vm.runInContext('activeSource.' + draft, session.context), 0);
+        assert.equal(session.get('config-notice').hidden, true);
+
+        const unavailable = await boot({ config, initialStorage: seed });
+        const store = unavailable.context.localStorage.setItem;
+        unavailable.context.localStorage.setItem = () => { throw new Error('Blocked write'); };
+        await applyDeploymentOptions(unavailable, changed);
+        assert.equal(unavailable.context.browserContext().sessionOnly, true);
+        assert.equal(vm.runInContext('activeSource.' + draft, unavailable.context), 0);
+        assert.match(unavailable.get('config-notice').textContent, /Could not clear incompatible duration preferences from browser storage/);
+        assert.deepEqual(JSON.parse(unavailable.saved.get(key)), original);
+        await applyDeploymentOptions(unavailable, config);
+        assert.equal(vm.runInContext('activeSource.' + draft, unavailable.context), 0,
+            'failed persistence cannot revive a discarded bound in this session');
+        assert.match(unavailable.get('config-notice').textContent, /Could not clear incompatible duration preferences/);
+        unavailable.context.localStorage.setItem = store;
+        await applyDeploymentOptions(unavailable, config);
+        assert.deepEqual(JSON.parse(unavailable.saved.get(key)), { interval: 10 },
+            'a later writable storage operation repairs the saved record without saving session changes');
+        const repaired = await boot({ config, initialStorage: unavailable.saved });
+        assert.equal(vm.runInContext('activeSource.' + draft, repaired.context), 0);
+        assert.equal(repaired.get('config-notice').hidden, true);
+
+        const blocked = await boot({ config, initialStorage: seed, storageBlocked: true });
+        assert.equal(blocked.context.browserContext().sessionOnly, true);
+        await applyOptions(blocked, original, false);
+        await applyDeploymentOptions(blocked, changed);
+        assert.equal(vm.runInContext('activeSource.' + draft, blocked.context), 0);
+        assert.deepEqual(JSON.parse(blocked.saved.get(key)), original);
+        await applyOptions(blocked, { interval: 10 }, false);
+        assert.doesNotMatch(blocked.get('config-notice').textContent, /incompatible duration preferences/);
+    }
+});
+
 test('live filters reuse All Pics manifest records and keep the shuffle round on restore', async () => {
     const config = normalizeConfigCopy({ manifestPath: 'library.json' });
     const root = { path: '', files: [{ path: 'live.HEIC' }, { path: 'live.MOV', duration: 8 }], folders: ['Child'] };
@@ -5454,7 +5637,9 @@ test('live filters reuse All Pics manifest records and keep the shuffle round on
     } });
     assert.equal(app.state().mediaFiles.length, 3);
     vm.runInContext('ensureShuffleHistory(); markShuffleSeen(mediaFiles.find(name => name.endsWith(".HEIC")))', app.context);
-    await applyOptions(app, { hideLivePhotoCompanions: true, minVideoDurationSeconds: 5 });
+    await applyOptions(app, { hideLivePhotoCompanions: false, minVideoDurationSeconds: 5, maxVideoDurationSeconds: 7 });
+    assert.deepEqual(app.state().mediaFiles.map(file => file.split('/').pop()), ['live.HEIC']);
+    await applyOptions(app, { hideLivePhotoCompanions: true, minVideoDurationSeconds: 5, maxVideoDurationSeconds: 0 });
     assert.deepEqual(app.state().mediaFiles.map(file => file.split('/').pop()), ['live.HEIC']);
     assert.equal(vm.runInContext('shuffleRound.seen.has(mediaFiles[0])', app.context), true);
     await applyOptions(app, {});
@@ -5490,6 +5675,42 @@ test('directory filters reuse original names and a fallback threshold applies ag
     await applyOptions(fallback, { minVideoDurationSeconds: 0 });
     assert.equal(fallback.state().mediaFiles.length, 1);
     assert.equal(fallback.get('warning-overlay').style.display, 'none');
+});
+
+test('maximum duration survives directory fallback and reappears after Refresh without stale data', async () => {
+    let offline = true;
+    const config = normalizeConfigCopy({ manifestPath: 'library.json', maxVideoDurationSeconds: 120 });
+    const app = await boot({ config, mediaEntries: ['long.mp4'], trackIntervals: true, fetchHandler: async url => {
+        if (new URL(url).pathname.endsWith('/library.json')) return offline ? { ok: false, status: 404 } : {
+            ok: true, json: async () => ({ version: 1, chunks: {},
+                root: { path: '', folders: [], files: [{ path: 'long.mp4', duration: 120.01 }] } })
+        };
+        return { ok: true, text: async () => '' };
+    } });
+    assert.match(app.get('scan-status').textContent, /without durations/);
+    assert.equal(app.state().mediaFiles.length, 1);
+    offline = false;
+    const load = app.context.loadGallery;
+    let pending;
+    app.context.loadGallery = options => { pending = load(options); return pending; };
+    [...app.intervals.values()][0].fn();
+    assert.ok(pending, 'the directory fallback timer starts a refresh');
+    await pending;
+    app.context.loadGallery = load;
+    // Automatic refresh continues the directory fallback. Manual Refresh
+    // revalidates the published index and applies its known durations.
+    assert.equal(app.state().mediaFiles.length, 1);
+    assert.match(app.get('scan-status').textContent, /without durations/);
+    await app.get('btn-refresh-grid').listeners.click();
+    assert.equal(app.state().mediaFiles.length, 0);
+    assert.equal(app.get('warning-message').textContent, 'No media matches this source’s filters.');
+    assert.equal(app.get('warning-server-help').hidden, true);
+    await applyOptions(app, { maxVideoDurationSeconds: 0 });
+    assert.equal(app.state().mediaFiles.length, 1);
+    assert.equal(app.get('warning-overlay').style.display, 'none');
+    await applyOptions(app, {});
+    await app.get('btn-refresh-grid').listeners.click();
+    assert.equal(app.state().mediaFiles.length, 0);
 });
 
 test('starting album changes survive reload without replacing explicit album links or breaking Back', async () => {
@@ -5610,12 +5831,13 @@ test('session album applies immediately through navigation with no preference wr
 
 test('filter edits reapply both rules to failed All Pics subtrees including previously hidden media', async () => {
     const config = normalizeConfigCopy({ manifestPath: 'library.json', discoveryMode: 'manifest',
-        hideLivePhotoCompanions: true, minVideoDurationSeconds: 5 });
+        hideLivePhotoCompanions: true, minVideoDurationSeconds: 5, maxVideoDurationSeconds: 120 });
     const index = { version: 1, root: { path: '', folders: ['Child'], files: [{ path: 'root.jpg', mtime: 20 }] },
         chunks: { Child: { file: 'child.json' } } };
     const child = { path: 'Child', folders: [], files: [
         { path: 'Child/kept.jpg', mtime: 10 }, { path: 'Child/live.HEIC', mtime: 30 },
-        { path: 'Child/live.MOV', mtime: 40, duration: 8 }, { path: 'Child/short.mp4', mtime: 50, duration: 3 }
+        { path: 'Child/live.MOV', mtime: 40, duration: 8 }, { path: 'Child/short.mp4', mtime: 50, duration: 3 },
+        { path: 'Child/long.mp4', mtime: 60, duration: 121 }
     ] };
     let failing = false;
     const app = await boot({ config, search: '?view=all&sort=oldest', fetchHandler: async url => {
@@ -5640,6 +5862,11 @@ test('filter edits reapply both rules to failed All Pics subtrees including prev
     await applyOptions(app, { hideLivePhotoCompanions: false, minVideoDurationSeconds: 0 });
     assert.deepEqual(files(), [...visible, 'live.MOV', 'short.mp4']);
     assert.equal(vm.runInContext('persistentVideoDurations.get(mediaFiles.at(-1))', app.context), 3);
+    await applyOptions(app, { hideLivePhotoCompanions: false, minVideoDurationSeconds: 0, maxVideoDurationSeconds: 0 });
+    assert.deepEqual(files(), [...visible, 'live.MOV', 'short.mp4', 'long.mp4']);
+    assert.equal(vm.runInContext('persistentVideoDurations.get(mediaFiles.at(-1))', app.context), 121);
+    await applyOptions(app, { hideLivePhotoCompanions: false, minVideoDurationSeconds: 0, maxVideoDurationSeconds: 120 });
+    assert.deepEqual(files(), [...visible, 'live.MOV', 'short.mp4']);
     assert.equal(app.get('scan-failures').hidden, false);
     failing = false;
     child.files = [];
@@ -5647,6 +5874,360 @@ test('filter edits reapply both rules to failed All Pics subtrees including prev
     assert.deepEqual(files(), ['root.jpg']);
     await applyOptions(app, {});
     assert.deepEqual(files(), ['root.jpg']);
+});
+
+// Use the real Options handlers with a small DOM stand-in so navigation and
+// draft persistence regressions run in the regular Node suite.
+async function openOptionsFixture(config, options = {}) {
+    let hooks;
+    const app = await boot({ ...options, config, optionsApi: { init(value) { hooks = value; } } });
+    app.get('select-source').options = [];
+    let focused = null;
+    class Element {
+        constructor(tag = 'div') {
+            this.tag = tag; this.children = []; this.attributes = {}; this.value = ''; this.hidden = false;
+        }
+        append(...children) { this.children.push(...children); }
+        replaceChildren(...children) { this.children = children; }
+        add(option) { this.append(option); }
+        setAttribute(name, value) { this.attributes[name] = String(value); }
+        removeAttribute(name) { delete this.attributes[name]; }
+        get value() { return this._value; }
+        set value(value) { this._value = String(value); }
+        get valueAsNumber() { return this.value === '' ? NaN : Number(this.value); }
+        find(predicate) {
+            for (const child of this.children) {
+                if (predicate(child)) return child;
+                const match = child.find(predicate);
+                if (match) return match;
+            }
+            return null;
+        }
+        querySelector(selector) {
+            return this.find(node => selector === '[aria-invalid=true]' ? node.attributes['aria-invalid'] === 'true' :
+                selector.startsWith('.') ? node.className === selector.slice(1) : node.tag === selector);
+        }
+        focus() { focused = this.id; }
+        getClientRects() { return [1]; }
+        showModal() { this.open = true; }
+        close() { this.open = false; this.onclose?.(); }
+    }
+    const ids = ['dialog', 'rail', 'picker', 'content', 'save', 'status', 'reload', 'restore', 'browser',
+        'deployment', 'heading', 'summary', 'fields', 'scope', 'cancel', 'close'];
+    const elements = new Map(ids.map(id => {
+        const element = new Element();
+        element.id = 'options-' + id;
+        return [element.id, element];
+    }));
+    for (const id of ['btn-edit-config', 'btn-warning-options', 'btn-grid-options']) {
+        const button = new Element('button');
+        button.id = id; elements.set(id, button);
+    }
+    const get = id => elements.get(id) || elements.get('options-dialog').find(node => node.id === id);
+    const byId = id => get('options-' + id);
+    const shell = new Element();
+    shell.className = 'options-shell';
+    byId('dialog').append(shell);
+    shell.append(byId('fields'));
+    const runtime = JSON.parse(JSON.stringify(config));
+    let revision = 0;
+    const remote = () => ({ revision: String(revision), runtime, saved: runtime, managed: {} });
+    const context = vm.createContext({
+        window: { FolderFrameSettings: api }, location: { href: base },
+        document: { getElementById: get, createElement: tag => new Element(tag) },
+        Option: class extends Element { constructor(text, value) { super('option'); this.textContent = text; this.value = value; } },
+        AbortController, setTimeout, clearTimeout,
+        fetch: async (url, request) => {
+            if (request.method === 'POST') {
+                for (const [group, changes] of Object.entries(JSON.parse(request.body).changes)) {
+                    const target = group.startsWith('sources.') ? runtime.sources.find(source => 'sources.' + source.id === group)
+                        : (runtime[group] ||= {});
+                    for (const [key, value] of Object.entries(changes)) {
+                        if (value === null) delete target[key];
+                        else target[key] = value;
+                    }
+                }
+                revision++;
+            }
+            const value = url.endsWith('capabilities') ? { configEditor: true } : remote();
+            return { ok: true, json: async () => JSON.parse(JSON.stringify(value)) };
+        }
+    });
+    vm.runInContext(fs.readFileSync(path.join(__dirname, '../options.js'), 'utf8'), context);
+    context.window.FolderFrameOptions.init(hooks);
+    const open = () => get('btn-edit-config').onclick({ currentTarget: get('btn-edit-config') });
+    const field = (group, key) => get('option-' + group + '-' + key);
+    const edit = (group, key, value) => {
+        const input = field(group, key);
+        input.value = String(value);
+        if (input.tag === 'select') input.onchange();
+        else input.oninput();
+    };
+    const navigate = (section, mobile) => {
+        if (mobile) {
+            byId('picker').value = section;
+            byId('picker').onchange();
+        } else {
+            byId('rail').children.find(button => button.textContent === section).onclick();
+        }
+    };
+    return { app, open, byId, field, edit, navigate, focused: () => focused };
+}
+
+function durationRecoveryFixture(draft, value, restriction, limit) {
+    const config = normalizeConfigCopy({});
+    config.sources.push({ id: 'archive', label: 'Archive', path: 'archive/' });
+    config.embed = { ...config.embed, rememberPreferences: true };
+    const changed = JSON.parse(JSON.stringify(config));
+    changed.sources[0][restriction] = limit;
+    const normalized = normalize(config);
+    const key = api.resolveSettings(normalized, '').preferenceKey;
+    const siblings = [
+        api.resolveSettings(normalized, '?source=archive').preferenceKey,
+        api.resolveSettings(normalized, '?profile=embed').preferenceKey,
+        api.resolveSettings(api.normalizeConfig(config, 'https://example.test/other/index.html'), '').preferenceKey
+    ];
+    const original = { [draft]: value, interval: 10 };
+    const seed = new Map([[key, JSON.stringify(original)],
+        ...siblings.map(other => [other, JSON.stringify(original)])]);
+    return { config, changed, key, siblings, original, seed };
+}
+
+const durationRecoveryCases = [
+    ['maxVideoDurationSeconds', 30, 'minVideoDurationSeconds', 60, 90],
+    ['minVideoDurationSeconds', 60, 'maxVideoDurationSeconds', 30, 20]
+];
+
+function allowStorageWrites(app) {
+    const writes = [];
+    app.context.localStorage.setItem = (key, value) => {
+        if (key.startsWith('folderframe.preferences:')) writes.push(key);
+        app.saved.set(key, value);
+    };
+    return writes;
+}
+
+test('Options retains the saved duration origin when its storage probe fails', async () => {
+    for (const [draft, value, restriction, limit] of durationRecoveryCases) {
+        const { config, key, siblings, seed, original } = durationRecoveryFixture(draft, value, restriction, limit);
+        for (const timing of ['before-open', 'saved-here', 'during-deployment-save']) {
+            const initialStorage = new Map(seed);
+            if (timing === 'saved-here') initialStorage.delete(key);
+            const ui = await openOptionsFixture(config, { initialStorage });
+            if (timing === 'saved-here') await applyOptions(ui.app, original);
+            const app = ui.app;
+            if (timing === 'during-deployment-save') await ui.open();
+            app.context.localStorage.setItem = () => { throw new Error('Blocked write'); };
+            if (timing !== 'during-deployment-save') {
+                await ui.open();
+                assert.match(ui.byId('save').textContent, /session/);
+            }
+            ui.byId('deployment').onclick();
+            ui.edit('sources.photos', restriction, limit);
+            await ui.byId('save').onclick();
+            assert.equal(vm.runInContext('Boolean(pendingDurationCleanup)', app.context), true);
+            assert.equal(vm.runInContext('activeSource.' + draft, app.context), 0);
+            assert.match(app.get('config-notice').textContent, /Could not clear incompatible duration preferences/);
+            assert.deepEqual(JSON.parse(app.saved.get(key)), original);
+
+            const writes = allowStorageWrites(app);
+            ui.edit('sources.photos', restriction, 0);
+            await ui.byId('save').onclick();
+            assert.equal(vm.runInContext('pendingDurationCleanup', app.context), null);
+            assert.deepEqual(JSON.parse(app.saved.get(key)), { interval: 10 });
+            assert.deepEqual(writes, [key]);
+            for (const other of siblings) assert.equal(app.saved.get(other), seed.get(other));
+            const reload = await boot({ config, initialStorage: app.saved });
+            assert.equal(vm.runInContext('activeSource.' + draft, reload.context), 0);
+            assert.equal(reload.get('config-notice').hidden, true);
+        }
+    }
+});
+
+test('queued startup duration cleanup retries through toolbar and Options callbacks without saving session edits', async () => {
+    for (const [draft, value, restriction, limit] of durationRecoveryCases) {
+        const { config, changed, key, siblings, seed, original } = durationRecoveryFixture(draft, value, restriction, limit);
+        for (const action of ['btn-sort', 'btn-folder-sort', 'btn-grid-density', 'browser', 'deployment']) {
+            const ui = await openOptionsFixture(changed, { initialStorage: seed, storageWriteBlocked: true });
+            const app = ui.app;
+            assert.equal(vm.runInContext('Boolean(pendingDurationCleanup)', app.context), true);
+            assert.equal(vm.runInContext('activeSource.' + draft, app.context), 0);
+            assert.match(app.get('config-notice').textContent, /Could not clear incompatible duration preferences/);
+            let failures = 0;
+            app.context.localStorage.setItem = name => {
+                if (name === key) failures++;
+                throw new Error('Still blocked');
+            };
+            await app.get('btn-sort').listeners.click();
+            await app.get('btn-folder-sort').listeners.click();
+            assert.equal(failures, 2, 'repeated toolbar changes retry one pending cleanup each');
+            assert.equal(vm.runInContext('Boolean(pendingDurationCleanup)', app.context), true);
+            assert.deepEqual(JSON.parse(app.saved.get(key)), original);
+            const writes = allowStorageWrites(app);
+            if (action === 'browser') {
+                await ui.open();
+                ui.navigate('Slideshow', false);
+                ui.edit('browser', 'interval', 15);
+                await ui.byId('save').onclick();
+                assert.equal(app.state().slideshowInterval, 15);
+            } else if (action === 'deployment') {
+                await ui.open();
+                ui.byId('deployment').onclick();
+                ui.edit('sources.photos', restriction, 0);
+                await ui.byId('save').onclick();
+            } else {
+                await app.get(action).listeners.click();
+            }
+            assert.equal(vm.runInContext('pendingDurationCleanup', app.context), null, action);
+            assert.deepEqual(writes, [key], action);
+            assert.deepEqual(JSON.parse(app.saved.get(key)), { interval: 10 }, 'session edits never leak into storage');
+            assert.equal(app.context.browserContext().sessionOnly, true);
+            assert.match(app.get('config-notice').textContent, /Cleared incompatible duration preferences/);
+            for (const other of siblings) assert.equal(app.saved.get(other), seed.get(other));
+            await applyDeploymentOptions(app, config);
+            assert.equal(app.get('config-notice').hidden, true);
+            const reload = await boot({ config, initialStorage: app.saved });
+            assert.equal(vm.runInContext('activeSource.' + draft, reload.context), 0);
+            assert.equal(app.state().slideshowInterval, action === 'browser' ? 15 : 10);
+            assert.equal(reload.state().slideshowInterval, 10);
+        }
+    }
+});
+
+test('duration cleanup preserves newer cross-tab values and tracks saved bounds separately from session overrides', async () => {
+    for (const [draft, value, restriction, limit, validValue] of durationRecoveryCases) {
+        const { config, changed, key, seed } = durationRecoveryFixture(draft, value, restriction, limit);
+        const newer = { [draft]: validValue, interval: 30, gridDensity: 'compact' };
+        const queued = await boot({ config: changed, initialStorage: seed, storageWriteBlocked: true });
+        queued.saved.set(key, JSON.stringify(newer));
+        const writes = allowStorageWrites(queued);
+        await queued.get('btn-grid-density').listeners.click();
+        assert.equal(vm.runInContext('pendingDurationCleanup', queued.context), null);
+        assert.deepEqual(JSON.parse(queued.saved.get(key)), newer);
+        assert.deepEqual(writes, [], 'a newer value does not need to be rewritten');
+        assert.equal(queued.get('config-notice').hidden, true);
+
+        const unrelated = await boot({ config: changed, initialStorage: seed, storageWriteBlocked: true });
+        const editedElsewhere = { [draft]: value, interval: 30, gridDensity: 'compact' };
+        unrelated.saved.set(key, JSON.stringify(editedElsewhere));
+        const unrelatedWrites = allowStorageWrites(unrelated);
+        await unrelated.get('btn-grid-density').listeners.click();
+        assert.deepEqual(unrelatedWrites, [key]);
+        assert.deepEqual(JSON.parse(unrelated.saved.get(key)), { interval: 30, gridDensity: 'compact' });
+        assert.equal(vm.runInContext('pendingDurationCleanup', unrelated.context), null);
+
+        // A compatible session override must not mask an incompatible saved value.
+        const masked = await boot({ config, initialStorage: seed });
+        masked.context.localStorage.setItem = () => { throw new Error('Blocked'); };
+        assert.equal(masked.context.browserContext().sessionOnly, true);
+        await applyOptions(masked, { [draft]: validValue, interval: 15 }, false);
+        await applyDeploymentOptions(masked, changed);
+        assert.equal(vm.runInContext('activeSource.' + draft, masked.context), validValue);
+        assert.equal(vm.runInContext('Boolean(pendingDurationCleanup)', masked.context), true);
+        allowStorageWrites(masked);
+        await masked.get('btn-sort').listeners.click();
+        assert.deepEqual(JSON.parse(masked.saved.get(key)), { interval: 10 });
+        assert.equal(vm.runInContext('activeSource.' + draft, masked.context), validValue);
+
+        // An incompatible session choice must not delete a compatible saved one.
+        const separate = await boot({ config, initialStorage: new Map([[key, JSON.stringify(newer)]]) });
+        separate.context.localStorage.setItem = () => { throw new Error('Blocked'); };
+        assert.equal(separate.context.browserContext().sessionOnly, true);
+        await applyOptions(separate, { [draft]: value }, false);
+        await applyDeploymentOptions(separate, changed);
+        assert.equal(vm.runInContext('activeSource.' + draft, separate.context), 0);
+        assert.equal(vm.runInContext('pendingDurationCleanup', separate.context), null);
+        const separateWrites = allowStorageWrites(separate);
+        await separate.get('btn-sort').listeners.click();
+        assert.deepEqual(separateWrites, []);
+        assert.deepEqual(JSON.parse(separate.saved.get(key)), newer);
+    }
+});
+
+test('explicitly disabled preferences leave stored bounds and queued cleanup untouched', async () => {
+    for (const [draft, value, restriction, limit] of durationRecoveryCases) {
+        const { config, changed, key, seed, original } = durationRecoveryFixture(draft, value, restriction, limit);
+        for (const byUrl of [true, false]) {
+            const disabled = JSON.parse(JSON.stringify(changed));
+            if (!byUrl) disabled.defaults.rememberPreferences = false;
+            const app = await boot({ config: disabled, search: byUrl ? '?remember=0' : '', initialStorage: seed });
+            const writes = allowStorageWrites(app);
+            await app.get('btn-sort').listeners.click();
+            await applyOptions(app, { interval: 15 }, false);
+            await applyDeploymentOptions(app, disabled);
+            assert.equal(vm.runInContext('pendingDurationCleanup', app.context), null);
+            assert.deepEqual(writes, []);
+            assert.deepEqual(JSON.parse(app.saved.get(key)), original);
+        }
+
+        const app = await boot({ config: changed, initialStorage: seed, storageWriteBlocked: true });
+        const disabled = JSON.parse(JSON.stringify(config));
+        disabled.defaults.rememberPreferences = false;
+        const writes = allowStorageWrites(app);
+        await applyDeploymentOptions(app, disabled);
+        await app.get('btn-grid-density').listeners.click();
+        await applyOptions(app, { interval: 15 }, false);
+        assert.deepEqual(writes, []);
+        assert.equal(vm.runInContext('Boolean(pendingDurationCleanup)', app.context), true);
+        assert.deepEqual(JSON.parse(app.saved.get(key)), original);
+        await applyDeploymentOptions(app, config);
+        assert.deepEqual(writes, [key]);
+        assert.deepEqual(JSON.parse(app.saved.get(key)), { interval: 10 });
+        assert.equal(vm.runInContext('pendingDurationCleanup', app.context), null);
+    }
+});
+
+test('Options rescopes conflicting browser drafts to Libraries on desktop and mobile', async () => {
+    for (const [mobile, draft, value, restriction, limit, corrected] of [
+        [false, 'maxVideoDurationSeconds', 30, 'minVideoDurationSeconds', 60, 90],
+        [true, 'minVideoDurationSeconds', 60, 'maxVideoDurationSeconds', 30, 20]
+    ]) {
+        const ui = await openOptionsFixture(normalizeConfigCopy({}));
+        await ui.open();
+        ui.navigate('Gallery', mobile);
+        ui.edit('browser', 'gridDensity', 'compact');
+        ui.navigate('Libraries', mobile);
+        ui.edit('browser', draft, value);
+        ui.byId('deployment').onclick();
+        ui.edit('sources.photos', restriction, limit);
+        ui.navigate('Gallery', mobile);
+        await ui.byId('save').onclick();
+        ui.byId('browser').onclick();
+        assert.equal(ui.byId('heading').textContent, 'Libraries');
+        assert.equal(ui.byId('picker').value, 'Libraries');
+        assert.equal(ui.focused(), 'option-browser-' + draft);
+        assert.equal(ui.field('browser', draft).value, String(value));
+        assert.equal(ui.byId('save').disabled, true);
+        assert.match(ui.byId('status').textContent, /Minimum video length must not exceed maximum/);
+        ui.edit('browser', draft, corrected);
+        assert.equal(ui.byId('save').disabled, false);
+        ui.navigate('Gallery', mobile);
+        assert.equal(ui.field('browser', 'gridDensity').value, 'compact');
+        await ui.byId('save').onclick();
+        const key = vm.runInContext('preferenceKey', ui.app.context);
+        assert.deepEqual(JSON.parse(ui.app.saved.get(key)), { [draft]: corrected, gridDensity: 'compact' });
+    }
+});
+
+test('deployment save rebases unrelated browser edits without restoring a discarded saved bound', async () => {
+    const ui = await openOptionsFixture(normalizeConfigCopy({}));
+    await applyOptions(ui.app, { maxVideoDurationSeconds: 30 });
+    await ui.open();
+    ui.navigate('Gallery', false);
+    ui.edit('browser', 'gridDensity', 'compact');
+    ui.navigate('Libraries', false);
+    ui.byId('deployment').onclick();
+    ui.edit('sources.photos', 'minVideoDurationSeconds', 60);
+    await ui.byId('save').onclick();
+    ui.byId('browser').onclick();
+    assert.equal(ui.field('browser', 'maxVideoDurationSeconds').value, '');
+    assert.equal(ui.byId('save').disabled, false);
+    ui.navigate('Gallery', false);
+    assert.equal(ui.field('browser', 'gridDensity').value, 'compact');
+    await ui.byId('save').onclick();
+    const key = vm.runInContext('preferenceKey', ui.app.context);
+    assert.deepEqual(JSON.parse(ui.app.saved.get(key)), { gridDensity: 'compact' });
+    assert.equal(ui.app.get('config-notice').hidden, true);
 });
 
 test('deployment draft preserves explicit overrides, masks and TV presets without mutating the saved config', () => {
@@ -5678,5 +6259,12 @@ test('deployment draft preserves explicit overrides, masks and TV presets withou
     });
     setChange(remote, edits, 'index', 'shuffle', undefined);
     assert.equal(Object.hasOwn(edits, 'index'), false);
+    setChange(remote, edits, 'sources.two', 'minVideoDurationSeconds', 5);
+    setChange(remote, edits, 'sources.two', 'maxVideoDurationSeconds', 4);
+    assert.throws(model, /Minimum video length/);
+    setChange(remote, edits, 'sources.two', 'maxVideoDurationSeconds', 5);
+    assert.equal(model().config.sources[1].maxVideoDurationSeconds, 5);
+    setChange(remote, edits, 'sources.two', 'maxVideoDurationSeconds', undefined);
+    assert.equal(model().config.sources[1].maxVideoDurationSeconds, 0);
     assert.equal(JSON.stringify(remote), before);
 });
