@@ -186,6 +186,7 @@ and starts the embed as a controls-free slideshow including subfolders:
     "sortDateSource": "mtime",
     "interval": 5,
     "imageMode": "fit",
+    "blurredBackground": "off",
     "shuffle": false,
     "autoRefresh": true,
     "tvMode": false,
@@ -230,7 +231,9 @@ manifest mode is intended for static hosts and ignores `scanCache`.
 
 Each source can also opt in to hiding matching Live Photo `.mov` companions or
 videos outside optional minimum and maximum lengths when manifest durations are
-known. See the [media filter settings](CONFIGURATION.md#optional-media-filters).
+known. Enable `allowHide` for manual file and folder exclusions, managed in
+[Hidden Items](CONFIGURATION.md#hidden-items). See the
+[media filter settings](CONFIGURATION.md#optional-media-filters) for automatic rules.
 
 Deployments that publicly serve the worker's JSON status can also set an
 optional per-source `workerStatusPath`, for example
@@ -259,6 +262,7 @@ Put settings in `defaults` for both profiles or in `index`/`embed` to override t
 | `sortDateSource` | `"mtime"` | `"mtime"`, or `"capture"` to prefer image capture dates with mtime fallback |
 | `interval` | `5` | Seconds: 3, 5, 10, 15, 30, 60, 300, 900, 3600 |
 | `imageMode` | `"fit"` | `"fit"` or `"original"` |
+| `blurredBackground` | `"off"` | `"off"`, `"photos"`, or `"all"` (photos and videos with generated posters) |
 | `gridDensity` | `"comfortable"` | `"compact"`, `"comfortable"`, or `"spacious"` — grid thumbnail size |
 | `shuffle` | `false` | Boolean |
 | `autoRefresh` | `true` | Boolean: enable automatic rescanning |
@@ -857,7 +861,22 @@ video when it can decode a frame. `Family/clip.mov` maps to
 `thumbnails/Family/clip.mov.webp`, published through the existing manifest
 `thumbnailPath`. Posters preserve orientation and aspect ratio, never upscale,
 and use `--size` and `--quality`. Extraction runs sequentially with one FFmpeg
-thread and a bounded timeout; validated output is published atomically.
+thread and a 30-second budget per video. The generator publishes one validated
+poster atomically.
+
+For a known duration, a new poster starts 25% into the video, capped at 10
+seconds. Thumbnail-only scans use FFprobe when a poster needs generating.
+This probe shares the 30-second budget and is skipped for cached posters
+and cached failures. With no usable duration, extraction starts at one
+second. If extraction fails, it tries frame zero. If the initial frame is
+nearly black, it tries one later seek, 10 seconds further in or 75% into the
+video, whichever comes first. For unknown durations the later seek is at 10 seconds. A failed retry
+keeps the first valid frame, and a video with two black candidates still gets
+a poster. The check uses a 32 × 32 grayscale sample and retries only when at
+least 97% of samples are at or below 16 and the average is at or below 18
+on a 0–255 scale. Requiring almost the whole frame to be dark helps preserve
+night footage with visible detail and clips with black bars.
+
 The grid displays the poster with the play/duration badges. Missing or broken
 posters fall back once to the bounded browser video preview. Opening a tile
 still plays the original video.
@@ -870,9 +889,11 @@ cached posters for unchanged videos are retained. The master
 generates posters. Standalone users can pass `--no-video-thumbnails`.
 
 First scans take longer. Subsequent scans reuse posters by source size/mtime
-and generation settings/revision. Missing posters, changed sources, or changed
-size/quality trigger regeneration. Failed attempts are cached; later unchanged
-failures are informational. To retry, change the source/settings or remove its
+and generation settings/revision. The improved frame selection keeps existing
+poster and failure caches valid. It applies when a video is new or changed, a
+poster is missing, or existing rules call for regeneration, such as a change in
+size or quality. Failed attempts are cached. Later unchanged failures are
+informational. To retry, change the source/settings or remove its
 entry from the failure cache (default `thumbnails/.thumbnail-failures.json`;
 Docker: `/config/folderframe-data/thumbnail-failures.json`). Missing FFmpeg is
 reported once per scan without counting each video as a failure; installing it
@@ -979,6 +1000,17 @@ Use the image sizing button to switch between:
 The selected mode is remembered by the browser. Press Enter when focus is on the
 viewer background to switch between Fit Screen and Original Size. Enter and
 Space activate the focused button when you navigate the controls with Tab.
+
+To fill unused space in Fit Screen, choose **Gallery Options → Slideshow →
+Blurred background**. It defaults to **Off**, including in TV mode. **Photos
+only** uses the displayed photo. **Photos and videos** also uses available
+generated video posters. Videos without a usable poster keep the plain
+background. Original Size keeps the plain background as well.
+
+Enable it for this browser in Options, or set `"blurredBackground": "photos"`
+or `"all"` in configuration defaults, `index`, or `embed`. Use
+`?blurredBackground=off|photos|all` to override the setting for a link.
+Rendering a static backdrop can affect performance on lower-powered devices.
 
 ### Fullscreen
 
@@ -1102,6 +1134,10 @@ Supported options:
 
     imageMode=fit or imageMode=original
         Override the initial image sizing mode.
+
+    blurredBackground=off or blurredBackground=photos or blurredBackground=all
+        Fill unused viewer space in Fit mode. Off disables the backdrop, photos
+        enables it for photos, and all also uses available video posters.
 
     density=compact, density=comfortable, or density=spacious
         Override the grid thumbnail size.
@@ -1233,8 +1269,8 @@ Basic iframe:
     </style>
 
 The iframe URL accepts the same source, album, view, sort, interval, shuffle,
-autoplay, autorefresh, tv, imageMode, density, controls, showFilenames, download, copy,
-buttonLabels, and remember options. Use
+autoplay, autorefresh, tv, imageMode, blurredBackground, density, controls,
+showFilenames, download, copy, buttonLabels, and remember options. Use
 profile=embed to apply embed defaults from folderframe.config.json; otherwise
 the index defaults apply, even inside an iframe. Keyboard shortcuts work after
 the visitor clicks or focuses the embedded gallery.

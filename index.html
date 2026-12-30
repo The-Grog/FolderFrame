@@ -5,12 +5,13 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
     <meta name="theme-color" content="#050505">
     <title>FolderFrame</title>
-<link rel="stylesheet" href="styles.css?v=20261214-options">
+<link rel="stylesheet" href="styles.css?v=20261230-blurred-background">
 <link rel="icon" type="image/png" href="docs/images/folderframe-icon.png?v=20260828-brand">
 </head>
 <body>
     <div id="gallery-wrapper">
         <div id="media-viewport">
+            <canvas id="media-backdrop" width="1" height="1" aria-hidden="true" hidden></canvas>
             <div id="media-container">
                 <img id="gallery-image" alt="Gallery Image" draggable="false" style="display:none;">
                 <video id="gallery-video" style="display:none;" playsinline></video>
@@ -123,6 +124,10 @@
                         <button id="btn-copy-filename" class="btn btn-secondary ff-btn" type="button" role="menuitem" title="Copy filename" aria-label="Copy filename" disabled>
                             <svg aria-hidden="true" viewBox="0 0 24 24" width="18" height="18"><path fill="currentColor" d="M14 2H6c-1.1 0-2 .9-2 2v16c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V8l-6-6zm4 18H6V4h7v5h5v11zM8 12h8v2H8v-2zm0 4h8v2H8v-2z"/></svg>
                             <span class="button-label">Copy Filename</span>
+                        </button>
+                        <button id="btn-hide-media" class="btn btn-secondary ff-btn" type="button" role="menuitem" aria-haspopup="dialog" aria-controls="hide-media-dialog" hidden>
+                            <span id="hide-eye-icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 3l18 18M10.5 10.5a2 2 0 0 0 3 3M6.2 6.2C3.5 8 2 12 2 12s4 7 10 7c1.6 0 3-.4 4.2-1.2M9.6 5.3A10 10 0 0 1 12 5c6 0 10 7 10 7a15 15 0 0 1-2.6 3.6"/></svg></span>
+                            <span class="button-label">Hide from gallery</span>
                         </button>
                         <button id="btn-about-viewer" class="btn btn-secondary ff-btn about-menu-item" type="button" role="menuitem" aria-haspopup="dialog" aria-controls="about-dialog"><svg aria-hidden="true" viewBox="0 0 24 24" width="18" height="18"><circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="2"/><path fill="currentColor" d="M11 10h2v7h-2zm0-4h2v2h-2z"/></svg><span class="button-label">About FolderFrame</span></button>
                     </div>
@@ -245,6 +250,26 @@
             <button id="btn-back-to-top" class="btn btn-secondary back-to-top" type="button" hidden aria-label="Back to top">↑ Top</button>
         </div>
 
+        <dialog id="hide-media-dialog" class="about-dialog" aria-labelledby="hide-media-title" aria-describedby="hide-item-help">
+            <div class="about-heading"><h2 id="hide-media-title">Hide from gallery?</h2></div>
+            <strong id="hide-item-name"></strong>
+            <small id="hide-item-parent"></small>
+            <p id="hide-item-help"></p>
+            <fieldset id="hide-scope" hidden>
+                <legend>Visibility scope</legend>
+                <label><input type="radio" name="hide-scope" id="hide-scope-browser" checked> This browser</label>
+                <label><input type="radio" name="hide-scope" id="hide-scope-all"> All devices</label>
+            </fieldset>
+            <output id="hide-item-status" aria-live="polite"></output>
+            <footer class="hidden-actions">
+                <button id="btn-hide-cancel" class="btn btn-secondary" type="button" autofocus>Cancel</button>
+                <button id="btn-hide-confirm" class="btn btn-primary" type="button">Hide</button>
+            </footer>
+        </dialog>
+        <div id="hidden-feedback" hidden>
+            <output id="hidden-feedback-text" aria-live="polite"></output>
+            <button id="btn-hidden-undo" class="btn btn-secondary" type="button" hidden>Undo</button>
+        </div>
         <dialog id="options-dialog" class="about-dialog" aria-labelledby="options-title">
             <div class="options-top about-heading">
                 <h2 id="options-title">Gallery options</h2>
@@ -304,6 +329,7 @@
                 <p id="warning-offline-note" class="offline-note">Opening the HTML directly with <code>file://</code> will not work because browsers cannot scan local directories.</p>
                 <div class="warning-actions">
                     <button id="btn-retry-warning" class="btn btn-primary">Scan Again</button>
+                    <button id="btn-warning-hidden" class="btn btn-secondary" aria-haspopup="dialog" aria-controls="options-dialog" hidden>Manage Hidden Items</button>
                     <button id="btn-warning-options" class="btn btn-secondary" aria-haspopup="dialog" aria-controls="options-dialog">Edit configuration</button>
                     <button id="btn-warning-previous" class="btn btn-secondary" hidden>Previous location</button>
                     <button id="btn-warning-root" class="btn btn-secondary" hidden>Gallery root</button>
@@ -315,9 +341,9 @@
 
     <p id="config-notice" role="status" hidden></p>
     <script src="resilience.js?v=20261210-original-verification"></script>
-<script src="settings.js?v=20261218-duration-filters"></script>
+<script src="settings.js?v=20261230-blurred-background"></script>
 <script src="about.js?v=20261122-about"></script>
-<script src="options.js?v=20261218-duration-filters"></script>
-<script src="app.js?v=20261218-duration-filters"></script>
+<script src="options.js?v=20261230-blurred-background"></script>
+<script src="app.js?v=20261230-blurred-background"></script>
 </body>
 </html>

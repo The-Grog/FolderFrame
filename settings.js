@@ -3,7 +3,7 @@
     'use strict';
     const DEFAULTS = Object.freeze({
         album: '', view: 'folders', sort: 'filename', folderSort: 'filename', sortDateSource: 'mtime', interval: 5, imageMode: 'fit',
-        shuffle: false, autoRefresh: true, refreshInterval: 120, tvMode: false,
+        blurredBackground: 'off', shuffle: false, autoRefresh: true, refreshInterval: 120, tvMode: false,
         autoplay: false, rememberPreferences: true, controls: true, showFilenames: true,
         showDownloadButton: true, showCopyButton: true, showButtonLabels: false,
         showExifPanel: true, showGps: true,
@@ -13,7 +13,8 @@
     const SORT_MODES = Object.freeze(['filename', 'filename-desc', 'oldest', 'newest']);
     const BOOLEAN_KEYS = ['shuffle', 'autoRefresh', 'tvMode', 'autoplay', 'rememberPreferences', 'controls', 'showFilenames',
         'showDownloadButton', 'showCopyButton', 'showButtonLabels', 'showExifPanel', 'showGps'];
-    const SAVED_KEYS = ['album', 'view', 'sort', 'folderSort', 'interval', 'imageMode', 'shuffle', 'autoRefresh', 'gridDensity',
+    const SAVED_KEYS = ['album', 'view', 'sort', 'folderSort', 'interval', 'imageMode', 'blurredBackground', 'shuffle',
+        'autoRefresh', 'gridDensity',
         'refreshInterval', 'showFilenames', 'showButtonLabels', 'showDownloadButton', 'showCopyButton',
         'showExifPanel', 'showGps', 'videoTranscodeFallback'];
     const DURATION_KEYS = ['minVideoDurationSeconds', 'maxVideoDurationSeconds'];
@@ -51,6 +52,8 @@
                 if (!['mtime', 'capture'].includes(item)) throw new Error('sortDateSource must be mtime or capture');
             } else if (key === 'imageMode') {
                 if (!['fit', 'original'].includes(item)) throw new Error('imageMode must be fit or original');
+            } else if (key === 'blurredBackground') {
+                if (!['off', 'photos', 'all'].includes(item)) throw new Error('blurredBackground must be off, photos, or all');
             } else if (key === 'videoTranscodeFallback') {
                 if (!['auto', 'off'].includes(item)) throw new Error('videoTranscodeFallback must be auto or off');
             } else if (key === 'gridDensity') {
@@ -139,6 +142,9 @@
                     throw new Error('refreshPath must be a same-origin HTTP(S) endpoint without credentials, query strings, or fragments');
                 }
             }
+            if (entry.allowHide !== undefined && typeof entry.allowHide !== 'boolean') {
+                throw new Error('allowHide must be true or false');
+            }
             if (entry.scanCache !== undefined && typeof entry.scanCache !== 'boolean') {
                 throw new Error('scanCache must be true or false');
             }
@@ -167,7 +173,7 @@
                 manifestPath: entry.manifestPath || null, manifestUrl: manifestUrl?.href || null,
                 workerStatusPath: entry.workerStatusPath || null, workerStatusUrl: workerStatusUrl?.href || null,
                 refreshPath: entry.refreshPath || null, refreshUrl: refreshUrl?.href || null,
-                scanCache: entry.scanCache === true, discoveryMode,
+                scanCache: entry.scanCache === true, discoveryMode, allowHide: entry.allowHide === true,
                 hideLivePhotoCompanions: entry.hideLivePhotoCompanions === true, ...durations };
         });
         return {
@@ -187,7 +193,7 @@
 
     function urlSettings(params, sources, warnings) {
         const aliases = { source: 'source', album: 'album', view: 'view', sort: 'sort', folderSort: 'folderSort', sortDate: 'sortDateSource', interval: 'interval',
-            imageMode: 'imageMode', shuffle: 'shuffle', autorefresh: 'autoRefresh',
+            imageMode: 'imageMode', blurredBackground: 'blurredBackground', shuffle: 'shuffle', autorefresh: 'autoRefresh',
             tv: 'tvMode', autoplay: 'autoplay', remember: 'rememberPreferences', controls: 'controls', showFilenames: 'showFilenames',
             download: 'showDownloadButton', copy: 'showCopyButton', buttonLabels: 'showButtonLabels',
             exif: 'showExifPanel', gps: 'showGps', density: 'gridDensity',
@@ -328,7 +334,101 @@
         return new URL(relative.split('/').map(encodeURIComponent).join('/') + '.webp', source.thumbnailUrl).href;
     }
 
+    const HIDDEN_PATH_LIMIT = 100000;
+    const HIDDEN_BYTE_LIMIT = 8 * 1024 * 1024;
+
+    function hiddenPath(value) {
+        if (typeof value !== 'string' || value.length > 4096 || /[\\\x00-\x1f\x7f\ud800-\udfff]/u.test(value) ||
+            /^[A-Za-z]:\//.test(value) || value.split('/').some(part => !part || part === '.' || part === '..') ||
+            (value.length > 1024 && new TextEncoder().encode(value).length > 4096)) throw new Error('Expected a valid library-relative path.');
+        return value;
+    }
+
+    function hiddenPathSet(paths) {
+        if (!Array.isArray(paths) || paths.length > HIDDEN_PATH_LIMIT) throw new Error('Invalid hidden path list.');
+        return new Set(paths.map(hiddenPath));
+    }
+
+    function hiddenItemPath(value) {
+        const folder = typeof value === 'string' && value.endsWith('/');
+        const path = hiddenPath(folder ? value.slice(0, -1) : value);
+        return folder ? path + '/' : path;
+    }
+
+    function hiddenItems(record) {
+        if (!object(record) || Object.keys(record).length !== 2 || !Array.isArray(record.files) || !Array.isArray(record.folders)) {
+            throw new Error('Expected separate hidden file and folder arrays.');
+        }
+        const items = hiddenPathSet(record.files);
+        for (const folder of hiddenPathSet(record.folders)) items.add(folder + '/');
+        if (items.size > HIDDEN_PATH_LIMIT) throw new Error('The hidden item list is too large.');
+        return items;
+    }
+
+    function hiddenItemLists(items) {
+        const lists = { files: [], folders: [] };
+        for (const path of items) {
+            if (path.endsWith('/')) lists.folders.push(path.slice(0, -1));
+            else lists.files.push(path);
+        }
+        return lists;
+    }
+
+    function hiddenDocument(raw) {
+        if (!object(raw) || raw.version !== 1 || !object(raw.sources)) {
+            throw new Error('Unsupported or invalid folderframe.hidden.json.');
+        }
+        const sources = new Map();
+        let count = 0;
+        for (const [id, paths] of Object.entries(raw.sources)) {
+            if (!/^[A-Za-z0-9_-]+$/.test(id)) throw new Error('Invalid hidden file library ID.');
+            const entries = hiddenItems(paths);
+            count += entries.size;
+            if (count > HIDDEN_PATH_LIMIT) throw new Error('The hidden file list is too large.');
+            sources.set(id, entries);
+        }
+        return sources;
+    }
+
+    function hiddenFileUrl(source, path) {
+        return source.url + path.split('/').map(encodeURIComponent).join('/');
+    }
+
+    function reviewHiddenPaste(text, knownPaths) {
+        if (text.length > HIDDEN_BYTE_LIMIT) throw new Error('The pasted list is too large.');
+        const paths = new Set(), names = new Set(), invalid = [], ambiguous = [], unresolved = [];
+        for (const line of new Set(text.split(/\r\n|\n|\r/))) {
+            if (!line.trim()) continue;
+            try {
+                const path = hiddenItemPath(line.replace(/\\/g, '/'));
+                (path.includes('/') ? paths : names).add(path);
+            } catch { invalid.push(line); }
+        }
+        const matches = new Map();
+        if (names.size) {
+            for (const path of knownPaths) {
+                const name = path.slice(path.lastIndexOf('/') + 1);
+                if (!names.has(name)) continue;
+                if (!matches.has(name)) matches.set(name, []);
+                matches.get(name).push(path);
+            }
+        }
+        for (const name of names) {
+            const choices = matches.get(name);
+            if (!choices?.length) unresolved.push(name);
+            else if (choices.length === 1) paths.add(choices[0]);
+            else ambiguous.push({ name, paths: choices });
+        }
+        return { paths, invalid, ambiguous, unresolved };
+    }
+
+    function hiddenEdits(base, draft) {
+        return { add: [...draft].filter(path => !base.has(path)), remove: [...base].filter(path => !draft.has(path)) };
+    }
+
     const api = { normalizeConfig, resolveSettings, validateSettings, validatePreferences, directoryUrl, mediaUrl,
+        hiddenPath, hiddenItemPath, hiddenItems, hiddenItemLists, hiddenDocument, hiddenFileUrl,
+        reviewHiddenPaste, hiddenEdits, HIDDEN_BYTE_LIMIT,
         relativeMediaPath, listingEntry, thumbnailUrl, SORT_MODES, INTERVALS, SAVED_KEYS, FILTER_KEYS, DURATION_KEYS, durationPreferences, validDurationRange, DURATION_RANGE_ERROR };
     if (typeof module !== 'undefined' && module.exports) module.exports = api;
     else root.FolderFrameSettings = api;

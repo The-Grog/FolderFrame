@@ -68,9 +68,12 @@ FOLDERFRAME_VIDEO_THUMBNAILS=false (Unraid: Video Thumbnails) or pass
 --no-video-thumbnails to stop new video posters while retaining confirmed
 unchanged posters. FOLDERFRAME_THUMBNAILS=false disables all generation;
 --manifest-only never generates previews. First scans take longer; unchanged
-posters reuse source/settings signatures. Failed attempts remain cached until
-the source/settings change or the corresponding thumbnail-failure cache entry
-is removed. Missing FFmpeg retries automatically after installation. The grid
+posters reuse source/settings signatures after an upgrade. New extractions
+start a quarter of the way into the video (up to 10 seconds), or at one second
+if the duration is unknown. FFprobe can supply duration without a manifest
+when a poster needs generating. A nearly black frame can trigger one later
+capture. Failed attempts remain cached until the source/settings change or the
+corresponding thumbnail-failure cache entry is removed. Missing FFmpeg retries automatically after installation. The grid
 uses posters without loading videos and falls back once to browser previews
 when missing/broken. Thumbnail status totals include images and video posters.
 Originals remain read-only. See README.md for cache paths and details.
@@ -614,6 +617,10 @@ Supported options:
     imageMode=fit or imageMode=original
         Override the initial image sizing mode.
 
+    blurredBackground=off or blurredBackground=photos or blurredBackground=all
+        Fill unused viewer space in Fit mode. Off disables the backdrop, photos
+        enables it for photos, and all also uses available video posters.
+
     density=compact, density=comfortable, or density=spacious
         Override the grid thumbnail size.
 
@@ -724,8 +731,8 @@ Basic iframe:
     </style>
 
 The iframe URL accepts the same source, album, view, sort, interval, shuffle,
-autoplay, autorefresh, tv, imageMode, density, controls, showFilenames, download, copy,
-buttonLabels, and remember options. Use
+autoplay, autorefresh, tv, imageMode, blurredBackground, density, controls,
+showFilenames, download, copy, buttonLabels, and remember options. Use
 profile=embed to apply embed defaults from folderframe.config.json; otherwise
 the index defaults apply, even inside an iframe. Keyboard shortcuts work after
 the visitor clicks or focuses the embedded gallery.

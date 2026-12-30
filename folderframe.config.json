@@ -19,6 +19,7 @@
     "sortDateSource": "mtime",
     "interval": 5,
     "imageMode": "fit",
+    "blurredBackground": "off",
     "shuffle": false,
     "autoRefresh": true,
     "tvMode": false,

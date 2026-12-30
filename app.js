@@ -44,13 +44,14 @@ function clearMediaSource(element) {
 
 function stopViewerSession() {
     if (!viewerSession) return;
+    clearMediaBackdrop();
     rememberViewerVideoMute();
     viewerSession.controller.abort();
     clearTimeout(viewerSession.timer);
     viewerSession = null;
     // Cancel the browser request too, including a streamed server transcode.
     video.pause();
-    video.onended = video.onerror = video.onpause = null;
+    video.onended = video.onerror = video.onpause = video.onloadedmetadata = null;
     clearMediaSource(video);
     video.muted = !controlsEnabled || userVideoMuted;
     btnCompatiblePlayback.hidden = true;
@@ -294,7 +295,8 @@ async function findAlbumCover(folder, signal, { excluded = new Set(), listingCac
         visited.add(candidate.folder); listingsChecked++;
         let listing = listingCache?.get(candidate.folder);
         if (!listing) {
-            listing = await scanDirectory(candidate.folder, { signal });
+            listing = await scanDirectory(candidate.folder, { signal,
+                listingCache: { directories: galleryDirectories, reuse: galleryDirectories } });
             if (signal.aborted) throw resilience.abortError();
             listingCache?.set(candidate.folder, listing);
         }
@@ -371,7 +373,7 @@ async function loadAlbumPreview(item, folder, signal) {
             item.hidden = true;
             item.dataset.emptyAlbum = 'true';
             if (result.ignored) item.dataset.ignoredAlbum = 'true';
-            if (item.parentElement === thumbnailGrid) {
+            if (item.parentElement === thumbnailGrid || item.parentElement?.parentElement === thumbnailGrid) {
                 if (updateFolderSortVisibility()) {
                     updateGalleryHeaderLayout();
                     sizeOptionsMenu(gridOptionsMenu);
@@ -479,6 +481,7 @@ let slideshowPauseVersion = 0;
 let userVideoMuted = false;
 let slideshowAnimationFrame = null, slideshowStartedAt = 0;
 let uiVisible = true, idleTimer = null, imageMode = 'fit', isGridViewActive = true;
+let blurredBackground = 'off';
 let shuffleEnabled = false, autoRefreshEnabled = true, tvModeEnabled = false;
 const SHUFFLE_HISTORY_LIMIT = 100;
 let shuffleHistory = [];
@@ -681,7 +684,7 @@ function listingFromManifest(record, expectedPath, manifestMetadata, valid = val
         if (isDurationFilteredVideo(metadata)) durationFilteredVideos.push(file);
         else filePaths.push(file);
     }
-    const listing = filterFolderListing(filePaths, [...valid.folders], { durationFilteredVideos, manifestMetadata });
+    const listing = filterFolderListing(filePaths, [...valid.folders], { folder: expectedPath, durationFilteredVideos, manifestMetadata });
     const listedFiles = new Set(listing.filePaths);
     for (const file of persistentVideoDurations.keys()) {
         const relative = settingsApi.relativeMediaPath(activeSource, file);
@@ -974,6 +977,7 @@ let specialImagePool = null;
 
 const $ = (id) => document.getElementById(id);
 const viewport = $('media-viewport');
+const backdropCanvas = $('media-backdrop');
 const container = $('media-container');
 const img = $('gallery-image');
 const video = $('gallery-video');
@@ -1048,10 +1052,11 @@ const btnCloseVideoError = $('btn-close-video-error');
 
 window.addEventListener('DOMContentLoaded', async () => {
     await loadConfiguration();
+    rebuildHiddenUrls();
     setupEventListeners();
     updateControlStates();
     updateFullscreenButton();
-    const loaded = await loadGallery({ preserveView: false });
+    const loaded = await loadGallery({ preserveView: false, refreshHidden: true });
     // Keep the landing URL intact. An inherited album must not become an
     // explicit URL override the next time this page reloads.
     if (loaded !== false) updateFolderHistory(currentFolder, 'replace', { keepUrl: true });
@@ -1093,15 +1098,29 @@ function filterLivePhotoCompanions(filePaths, source, companions) {
     });
 }
 
-function filterFolderListing(filePaths, folderNames, { ignored, durationFilteredVideos = [], manifestMetadata } = {}) {
+function filterFolderListing(filePaths, folderNames, { folder = '', ignored, durationFilteredVideos = [], manifestMetadata } = {}) {
     const companions = [];
-    const visible = filterLivePhotoCompanions(filePaths, activeSource, companions);
-    const listing = { filePaths: visible, folderNames };
+    // Determine companions from the original listing before manual hiding.
+    const available = filterLivePhotoCompanions(filePaths, activeSource, companions);
+    const manuallyHidden = [];
+    const visible = activeHiddenUrls.size || activeHiddenFolders.size ? available.filter(file => {
+        if (!isManuallyHidden(file)) return true;
+        manuallyHidden.push(file);
+        return false;
+    }) : available;
+    const manuallyHiddenFolders = [];
+    const visibleFolders = activeHiddenFolders.size ? folderNames.filter(name => {
+        const path = folder ? folder + '/' + name : name;
+        if (!underHiddenFolder(currentDirectoryUrl(path))) return true;
+        manuallyHiddenFolders.push(path);
+        return false;
+    }) : folderNames;
+    const listing = { filePaths: visible, folderNames: visibleFolders };
     if (ignored !== undefined) listing.ignored = ignored;
     // Keep only the evidence needed to revisit a pair or explain an empty view.
-    if (durationFilteredVideos.length || companions.length) {
+    if (durationFilteredVideos.length || companions.length || manuallyHidden.length || manuallyHiddenFolders.length) {
         listing.filters = {
-            durationFilteredVideos,
+            durationFilteredVideos, manuallyHidden, manuallyHiddenFolders,
             companionCandidates: companions.length ? [...filePaths.filter(isHeicFile), ...companions] : [],
             companionMetadata: manifestMetadata && companions.length
                 ? new Map(companions.map(file => [file, manifestMetadata.get(file)])) : null
@@ -1159,6 +1178,292 @@ let browserPreferences = {};
 let sessionOnly = false;
 let galleryProfile;
 let galleryDirectories = new Map();
+const emptyHiddenPaths = new Set();
+const browserHiddenRecords = new Map();
+let sharedHiddenPaths = new Map();
+let activeHiddenItems = emptyHiddenPaths;
+let activeHiddenUrls = emptyHiddenPaths;
+let activeHiddenFolders = emptyHiddenPaths;
+let hiddenReadGeneration = 0;
+let initialSharedHidden;
+let sharedHiddenReady = false;
+let sharedHiddenDocumentSeen = false;
+let hiddenOptions;
+let hiddenUndoTimer;
+
+function hiddenStorage(source, refresh = false) {
+    const params = new URLSearchParams(location.search);
+    params.set('source', source.id);
+    const { settings } = settingsApi.resolveSettings(galleryConfig, params);
+    const key = 'folderframe.hidden:' + JSON.stringify([galleryConfig.baseUrl, source.id, source.url]);
+    const sessionKey = settings.rememberPreferences ? key : 'session:' + key;
+    let entry = browserHiddenRecords.get(sessionKey);
+    if (entry && !refresh) return entry;
+    if (!entry) {
+        entry = { key, paths: emptyHiddenPaths, savedPaths: emptyHiddenPaths,
+            sessionOnly: !settings.rememberPreferences, raw: undefined, warning: '' };
+        browserHiddenRecords.set(sessionKey, entry);
+    }
+    if (!settings.rememberPreferences) return entry;
+    try {
+        const raw = localStorage.getItem(key);
+        if (entry.raw === raw && !entry.warning) return entry;
+        let savedPaths = emptyHiddenPaths;
+        if (raw !== null) {
+            if (raw.length > settingsApi.HIDDEN_BYTE_LIMIT) throw new Error('Hidden files record is too large.');
+            const record = JSON.parse(raw);
+            if (record?.version !== 1) throw new Error('Unsupported hidden files record.');
+            savedPaths = settingsApi.hiddenItems({ files: record.files, folders: record.folders });
+        }
+        if (entry.sessionOnly) {
+            const { add, remove } = settingsApi.hiddenEdits(entry.savedPaths, entry.paths);
+            entry.paths = new Set(savedPaths);
+            for (const path of remove) entry.paths.delete(path);
+            for (const path of add) entry.paths.add(path);
+        } else entry.paths = savedPaths;
+        entry.savedPaths = savedPaths;
+        entry.raw = raw;
+        entry.warning = '';
+    } catch {
+        entry.warning = 'The saved hidden list could not be read. Changes apply only until reload.';
+    }
+    return entry;
+}
+
+function refreshBrowserHidden(source) {
+    const entry = hiddenStorage(source);
+    const { paths, warning } = entry;
+    hiddenStorage(source, true);
+    const changed = paths !== entry.paths || warning !== entry.warning;
+    if (changed) hiddenOptions?.browserHiddenChanged(source.id);
+    return changed;
+}
+
+function canEditHiddenItems(source) {
+    return Boolean(source?.allowHide && controlsEnabled && !tvModeEnabled);
+}
+
+function hiddenLibrary(source) {
+    const entry = hiddenStorage(source);
+    return { browser: entry.paths, shared: sharedHiddenPaths.get(source.id) || emptyHiddenPaths,
+        canEdit: canEditHiddenItems(source),
+        sessionOnly: entry.sessionOnly || Boolean(entry.warning) || (source.id === activeSource.id && sessionOnly),
+        warning: entry.warning };
+}
+
+function rebuildHiddenUrls() {
+    const { browser, shared } = hiddenLibrary(activeSource);
+    const items = new Set(browser);
+    for (const path of shared) items.add(path);
+    if (items.size === activeHiddenItems.size && [...items].every(path => activeHiddenItems.has(path))) return false;
+    const files = new Set(), folders = new Set();
+    for (const path of items) {
+        const url = settingsApi.hiddenFileUrl(activeSource, path);
+        (path.endsWith('/') ? folders : files).add(url);
+    }
+    activeHiddenItems = items;
+    activeHiddenUrls = files;
+    activeHiddenFolders = folders;
+    return true;
+}
+
+function underHiddenFolder(url) {
+    if (!activeHiddenFolders.size) return false;
+    for (let slash = url.lastIndexOf('/'); slash >= activeSource.url.length; slash = url.lastIndexOf('/', slash - 1)) {
+        if (activeHiddenFolders.has(url.slice(0, slash + 1))) return true;
+    }
+    return false;
+}
+
+function isManuallyHidden(file) {
+    return Boolean(file && (activeHiddenUrls.has(file) || underHiddenFolder(file)));
+}
+
+function hiddenFeedback(message, undo) {
+    const box = $('hidden-feedback');
+    const button = $('btn-hidden-undo');
+    clearTimeout(hiddenUndoTimer);
+    $('hidden-feedback-text').textContent = message;
+    button.hidden = !undo;
+    button.onclick = undo ? async () => {
+        button.disabled = true;
+        try { await undo(); hiddenFeedback('Hidden item restored.'); }
+        catch (error) { hiddenFeedback(error.message); }
+        finally { button.disabled = false; }
+    } : null;
+    box.hidden = !message;
+    if (message) hiddenUndoTimer = setTimeout(() => {
+        if (document.activeElement === button) (isGridViewActive ? btnGridOptions : btnViewerOptions).focus?.();
+        box.hidden = true;
+        button.onclick = null;
+    }, undo ? 12000 : 8000);
+}
+
+async function loadSharedHidden(signal) {
+    const generation = ++hiddenReadGeneration;
+    let loaded;
+    let hasDocument = false;
+    try {
+        const raw = await resilience.request('./folderframe.hidden.json', {
+            body: 'text', timeout: 5000, cache: 'no-store', signal
+        });
+        // Static hosts can send the app shell for a missing optional file.
+        if (!sharedHiddenDocumentSeen && /^\s*(?:<!doctype\s+html\b|<html[\s>])/i.test(raw)) loaded = new Map();
+        else {
+            loaded = settingsApi.hiddenDocument(JSON.parse(raw));
+            hasDocument = true;
+        }
+    } catch (error) {
+        if (signal?.aborted || generation !== hiddenReadGeneration) return false;
+        if (error.status === 404) loaded = new Map();
+        else {
+            hiddenFeedback('Shared hidden files could not be read. The last available list is still applied.');
+            return false;
+        }
+    }
+    if (signal?.aborted || generation !== hiddenReadGeneration) return false;
+    sharedHiddenDocumentSeen ||= hasDocument;
+    sharedHiddenPaths = loaded;
+    return rebuildHiddenUrls();
+}
+
+async function hiddenEditorRequest(payload) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 15000);
+    try {
+        const response = await fetch('./folderframe-api/hidden-files', {
+            cache: 'no-store', signal: controller.signal,
+            ...(payload && { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) })
+        });
+        const data = await response.json();
+        if (!response.ok) {
+            const error = new Error(typeof data?.error === 'string' ? data.error : 'Could not save shared hidden files.');
+            error.status = response.status;
+            throw error;
+        }
+        if (typeof data?.revision !== 'string') throw new Error('Shared hidden files editing is unavailable.');
+        return { revision: data.revision, lists: settingsApi.hiddenDocument(data), added: data.added };
+    } finally { clearTimeout(timer); }
+}
+
+function applyHiddenVisibility() {
+    const viewed = mediaFiles[currentIndex];
+    const next = mediaFiles.filter(file => !isManuallyHidden(file));
+    const nextFolders = activeHiddenFolders.size ? subfolders.filter(name =>
+        !underHiddenFolder(currentDirectoryUrl(currentFolder ? currentFolder + '/' + name : name))) : subfolders;
+    const foldersChanged = nextFolders.length !== subfolders.length;
+    subfolders = nextFolders;
+    if (next.length === mediaFiles.length) {
+        if (foldersChanged && isGridViewActive) renderGridView();
+        return;
+    }
+    const hiddenViewed = isManuallyHidden(viewed);
+    const advanceShuffle = !isGridViewActive && hiddenViewed && shuffleEnabled;
+    const target = hiddenViewed && !advanceShuffle
+        ? mediaFiles.slice(currentIndex + 1).find(file => !isManuallyHidden(file)) ?? next[0] : viewed;
+    replaceMediaFiles(next, target, { advanceShuffle });
+    if (!isGridViewActive && next.length) {
+        if (hiddenViewed) showMedia(currentIndex, { automaticPlayback: slideshowPlaying });
+        else mediaIndex.textContent = (currentIndex + 1) + ' / ' + next.length;
+    } else {
+        if (!next.length) stopSlideshow();
+        renderGridView();
+    }
+}
+
+async function refreshHiddenGallery() {
+    if (!rebuildHiddenUrls()) return;
+    applyHiddenVisibility();
+    await loadGallery({ optionsChanged: true, reuseListings: true });
+}
+
+async function saveBrowserHidden(source, edits, sessionOnly = false, undoOf = null) {
+    if (!canEditHiddenItems(source)) throw new Error('Hidden items are read-only here.');
+    const record = hiddenStorage(source);
+    const persistent = !record.sessionOnly && !record.warning && !sessionOnly;
+    const undoConflict = 'Browser hidden items changed. This Hide cannot be undone.';
+    if (undoOf && (undoOf.paths !== record.paths || undoOf.persistent !== persistent)) {
+        throw new Error(undoConflict);
+    }
+    const next = new Set(record.paths);
+    for (const path of edits.remove) next.delete(settingsApi.hiddenItemPath(path));
+    for (const path of edits.add) next.add(settingsApi.hiddenItemPath(path));
+    const savedList = { version: 1, ...settingsApi.hiddenItemLists(next) };
+    if (persistent) {
+        // Unhiding and rehiding an item must produce a different saved snapshot.
+        savedList.revision = globalThis.crypto?.getRandomValues?.(new Uint32Array(4)).join('-') ||
+            `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    }
+    const content = JSON.stringify(savedList);
+    if (next.size > 100000 || new TextEncoder().encode(content).length > settingsApi.HIDDEN_BYTE_LIMIT) {
+        throw new Error('The hidden file list is too large.');
+    }
+    if (persistent) {
+        let actual;
+        try { actual = localStorage.getItem(record.key); }
+        catch { throw Object.assign(new Error('Browser storage is unavailable. Apply for this session to continue.'), { sessionAvailable: true }); }
+        if (actual !== record.raw) {
+            throw new Error(undoOf ? undoConflict : 'Hidden files changed in another tab. Reload before saving.');
+        }
+        try { localStorage.setItem(record.key, content); }
+        catch { throw Object.assign(new Error('Could not save hidden items. Apply for this session to continue.'), { sessionAvailable: true }); }
+        record.raw = content;
+        record.savedPaths = next;
+    } else {
+        record.sessionOnly = true;
+    }
+    record.paths = next;
+    if (source.id === activeSource.id) await refreshHiddenGallery();
+    return { paths: next, persistent };
+}
+
+async function saveSharedHidden(revision, changes) {
+    if (Object.keys(changes).some(id => !canEditHiddenItems(galleryConfig.sources.find(source => source.id === id)))) {
+        throw new Error('Hidden items are read-only here.');
+    }
+    let saved;
+    try { saved = await hiddenEditorRequest({ revision, changes }); }
+    catch (error) {
+        // A timeout or connection loss can follow a successfully committed write.
+        if (!error.status && await loadSharedHidden()) {
+            applyHiddenVisibility();
+            await loadGallery({ optionsChanged: true, reuseListings: true });
+        }
+        throw error;
+    }
+    hiddenReadGeneration++;
+    sharedHiddenDocumentSeen = true;
+    sharedHiddenPaths = saved.lists;
+    await refreshHiddenGallery();
+    return saved;
+}
+
+async function knownHiddenPaths(source) {
+    const known = new Set([...hiddenLibrary(source).browser, ...hiddenLibrary(source).shared]);
+    if (source.id !== activeSource.id) return known;
+    const addRecord = record => {
+        if (!Array.isArray(record?.files)) return;
+        for (const entry of record.files) {
+            try { if (isMediaFile(entry?.path || '')) known.add(settingsApi.hiddenPath(entry.path)); }
+            catch { /* An invalid manifest entry is not a candidate. */ }
+        }
+    };
+    for (const { filePaths } of galleryDirectories.values()) {
+        for (const file of filePaths) known.add(settingsApi.relativeMediaPath(source, file));
+    }
+    const state = persistentManifestState;
+    addRecord(state?.index?.root);
+    if (state?.chunks.size) {
+        for (const chunk of await Promise.allSettled(state.chunks.values())) {
+            if (chunk.status === 'fulfilled' && chunk.value) {
+                for (const record of Object.values(chunk.value.directories)) addRecord(record);
+            }
+        }
+    }
+    return known;
+}
+
+
 let configurationWarnings = [];
 let durationPreferenceWarning = '';
 // Keep the last observed saved duration overrides separate from session edits.
@@ -1256,6 +1561,7 @@ function applyBrowserPreferences(preferences, persistent) {
     if (!settingsApi.validDurationRange({ ...defaults, ...preferences })) {
         throw new Error(settingsApi.DURATION_RANGE_ERROR);
     }
+    const previous = settingsApi.resolveSettings(galleryConfig, params, undefined, browserPreferences);
     const next = settingsApi.resolveSettings(galleryConfig, params, undefined, preferences);
     if (persistent && (!rememberPreferences || sessionOnly)) {
         retryDurationPreferenceCleanup();
@@ -1276,7 +1582,7 @@ function applyBrowserPreferences(preferences, persistent) {
     browserPreferences = next.preferences;
     reconcileDurationPreferences(next);
     const sessionAlbum = !persistent && albumChanged ? next.settings.album : undefined;
-    applyGalleryOptions(next, sessionAlbum);
+    applyGalleryOptions(next, sessionAlbum, previous);
     return true;
 }
 
@@ -1286,6 +1592,7 @@ function applyDeploymentDefaults(runtime) {
     if (!source || source.url !== activeSource.url) return;
     const params = optionsSearch();
     params.set('source', activeSource.id);
+    const previous = settingsApi.resolveSettings(galleryConfig, params, undefined, browserPreferences);
     const startupAlbum = cfg => settingsApi.resolveSettings(cfg, params).settings.album;
     const newStartingAlbum = hasNavigationAlbum() && startupAlbum(galleryConfig) !== startupAlbum(config);
     galleryConfig = config;
@@ -1310,10 +1617,20 @@ function applyDeploymentDefaults(runtime) {
         const item = config.sources.find(candidate => candidate.id === option.value);
         if (item) option.textContent = item.label;
     }
-    applyGalleryOptions(next);
+    applyGalleryOptions(next, undefined, previous);
 }
 
-function applyGalleryOptions({ settings, source }, sessionAlbum) {
+function applyGalleryOptions({ settings, source }, sessionAlbum, previous) {
+    blurredBackground = settings.blurredBackground;
+    // A display-only preference must not reapply startup choices to a live viewer
+    // (for example, Shuffle may currently be on because of the TV button).
+    if (sessionAlbum === undefined && previous &&
+        Object.keys(settings).every(key => key === 'blurredBackground' || settings[key] === previous.settings[key]) &&
+        Object.keys(source).every(key => source[key] === previous.source[key])) {
+        updateMediaBackdrop();
+        return;
+    }
+    const sizingChanged = imageMode !== settings.imageMode;
     const discoveryChanged = activeSource.discoveryMode !== source.discoveryMode;
     const filtersChanged = settingsApi.FILTER_KEYS.some(key => activeSource[key] !== source[key]);
     const rebuild = discoveryChanged || filtersChanged || galleryViewMode !== settings.view ||
@@ -1332,14 +1649,18 @@ function applyGalleryOptions({ settings, source }, sessionAlbum) {
     refreshInterval = settings.refreshInterval;
     applyGridDensity(settings.gridDensity);
     applyDisplaySettings(settings);
+    if (!isGridViewActive && sizingChanged) applyViewerImageSizing();
+    else updateMediaBackdrop();
     clearAutoRefreshTimer();
     startAutoRefreshTimer();
     updateControlStates();
     renderBreadcrumb();
+    const hiddenChanged = rebuildHiddenUrls();
+    if (hiddenChanged) applyHiddenVisibility();
     if (sessionAlbum !== undefined && sessionAlbum !== currentFolder) {
         // Apply all changes in one scan. Keep the landing URL for the next reload.
         void navigateToFolder(sessionAlbum, { keepUrl: true });
-    } else if (rebuild) {
+    } else if (rebuild || hiddenChanged) {
         pendingGallerySorts = {};
         if (discoveryChanged) loadedGallery = null;
         void loadGallery({ optionsChanged: true, reuseListings: !discoveryChanged && !isScanning });
@@ -1391,6 +1712,7 @@ async function loadConfiguration() {
     sortDateSource = startupSettings.sortDateSource;
     slideshowInterval = startupSettings.interval;
     imageMode = startupSettings.imageMode;
+    blurredBackground = startupSettings.blurredBackground;
     shuffleEnabled = startupSettings.shuffle;
     autoRefreshEnabled = startupSettings.autoRefresh;
     refreshInterval = startupSettings.refreshInterval;
@@ -1568,6 +1890,7 @@ function setViewerOptionsOpen(open) {
     viewerOptionsMenu.hidden = !expanded;
     btnViewerOptions.setAttribute('aria-expanded', String(expanded));
     if (expanded) {
+        $('btn-hide-media').hidden = !activeSource?.allowHide || !controlsEnabled || tvModeEnabled || !mediaFiles[currentIndex];
         sizeOptionsMenu(viewerOptionsMenu);
         void viewerSession?.offerCompatiblePlayback?.();
     }
@@ -2046,6 +2369,11 @@ async function scanDirectory(folder = currentFolder, options = {}) {
     const source = activeSource;
     const url = currentDirectoryUrl(folder);
     const normalized = folder.split('/').filter(Boolean).join('/');
+    if (normalized && underHiddenFolder(url)) {
+        const listing = filterFolderListing([], []);
+        listing.filters = { durationFilteredVideos: [], companionCandidates: [], manuallyHiddenFolders: [normalized] };
+        return listing;
+    }
     if (usesPublishedManifest()) {
         const indexed = await persistentDirectoryListing(normalized, options);
         if (indexed) {
@@ -2060,11 +2388,12 @@ async function scanDirectory(folder = currentFolder, options = {}) {
     const directoryListing = (filePaths, folderNames, ignored) => {
         if (options.signal?.aborted || activeSource !== source) throw resilience.abortError();
         options.listingCache?.directories.set(normalized, { filePaths, folderNames, ignored });
+        options.listingCache?.directoryFolders?.add(normalized);
         // Directory listings have no durations, even after a manifest-backed scan.
         if (persistentVideoDurations.size) {
             for (const file of filePaths) persistentVideoDurations.delete(file);
         }
-        return filterFolderListing(excludeConfirmedDeletions(filePaths), folderNames, { ignored });
+        return filterFolderListing(excludeConfirmedDeletions(filePaths), folderNames, { folder: normalized, ignored });
     };
     const prior = options.listingCache?.reuse?.get(normalized);
     if (prior) return directoryListing(prior.filePaths, prior.folderNames, prior.ignored);
@@ -2524,7 +2853,7 @@ function revealFilteredCompanions(files, filterFolders, manifestMetadata) {
         if (!filters?.companionCandidates.length) continue;
         const candidates = excludeConfirmedDeletions(filters.companionCandidates);
         for (const file of filterLivePhotoCompanions(candidates, activeSource)) {
-            if (!isVideoFile(file)) continue;
+            if (!isVideoFile(file) || isManuallyHidden(file)) continue;
             included ??= new Set(files);
             if (included.has(file)) continue;
             included.add(file);
@@ -2553,15 +2882,23 @@ function updateEmptyGalleryWarning({ failedFolders = loadedGallery?.failedFolder
     hasAlbumCards = controlsEnabled && galleryViewMode === 'folders' && subfolders.length > 0 } = {}) {
     const empty = !failedFolders.length && !mediaFiles.length && !hasAlbumCards;
     const filteredEmpty = empty && hasFilteredMedia();
+    const hiddenEmpty = empty && [...galleryFilterFolders.values()].some(({ manuallyHidden, manuallyHiddenFolders }) =>
+        manuallyHiddenFolders?.length || manuallyHidden?.some(file =>
+            isManuallyHidden(file) && !confirmedDeletions.get(activeSource)?.has(file)));
     emptyFolderNotice = Boolean(empty && currentFolder);
     $('warning-title').textContent = emptyFolderNotice ? 'Album Is Empty' : 'No Media Detected';
     const message = $('warning-message');
-    if (filteredEmpty) message.textContent = 'No media matches this source’s filters.';
+    if (hiddenEmpty && currentFolder && underHiddenFolder(currentDirectoryUrl())) {
+        $('warning-title').textContent = 'Folder Is Hidden';
+        message.textContent = 'This folder is hidden. Open its parent or manage Hidden Items.';
+    } else if (hiddenEmpty) message.textContent = filteredEmpty ? 'No media remains after hiding and automatic filtering.' :
+        'All media in this folder is hidden.';
+    else if (filteredEmpty) message.textContent = 'No media matches this source’s filters.';
     else if (emptyFolderNotice) message.textContent = 'No supported photos or videos remain in this album.';
     else if (empty && isManifestOnlySource()) {
         message.textContent = 'The published media index contains no supported media. Regenerate and redeploy the index after adding files.';
     } else message.textContent = 'No supported media found in the selected folder/view.';
-    showWarning(empty, { filteredEmpty });
+    showWarning(empty, { filteredEmpty: filteredEmpty || hiddenEmpty, hiddenEmpty });
 }
 
 function removeConfirmedMedia(file, { advance = false } = {}) {
@@ -2653,7 +2990,8 @@ function recoverFailedSubtrees(previous, result, filterFolders, manifestMetadata
     // The previous visible list and its filter evidence together describe
     // the last known files, including MOVs and clips that can become visible.
     for (const file of previous.files) retain(file);
-    for (const { durationFilteredVideos, companionCandidates } of previous.filterFolders.values()) {
+    for (const { durationFilteredVideos, companionCandidates, manuallyHidden = [] } of previous.filterFolders.values()) {
+        for (const file of manuallyHidden) retain(file);
         for (const file of durationFilteredVideos) retain(file);
         for (const file of companionCandidates) retain(file);
     }
@@ -2668,14 +3006,14 @@ function recoverFailedSubtrees(previous, result, filterFolders, manifestMetadata
             if (isDurationFilteredVideo(metadata)) durationFilteredVideos.push(file);
             else eligible.push(file);
         }
-        const listing = filterFolderListing(eligible, [], { durationFilteredVideos, manifestMetadata });
+        const listing = filterFolderListing(eligible, [], { folder, durationFilteredVideos, manifestMetadata });
         if (listing.filters) filterFolders.set(folder, listing.filters);
         for (const file of listing.filePaths) result.files.push(file);
     }
 }
 
 async function loadGallery({ preserveView = true, forceCacheClear = false, silent = false, automatic = false,
-    optionsChanged = false, reuseListings = false } = {}) {
+    optionsChanged = false, reuseListings = false, refreshHidden = false } = {}) {
     if (isScanning && silent) return;
     // A refresh adopts the in-flight choices. Their previous owners may settle after cancellation.
     const selections = preserveView ? { ...pendingGallerySorts } : {};
@@ -2691,9 +3029,13 @@ async function loadGallery({ preserveView = true, forceCacheClear = false, silen
     const current = () => scanSession === session && !session.signal.aborted;
     const manifestMetadata = usesPublishedManifest() ? new Map() : null;
     const filterFolders = new Map();
-    const directories = new Map();
-    const listingCache = { directories, reuse: reuseListings ? galleryDirectories : null };
+    const directories = reuseListings ? new Map(galleryDirectories) : new Map();
+    // A pending Automatic scan can already have resolved individual folders.
+    session.directoryFolders = manifestMetadata && activeSource.thumbnailUrl ? new Set() : null;
+    const listingCache = { directories, reuse: reuseListings ? galleryDirectories : null,
+        directoryFolders: session.directoryFolders };
     let usedManifest = false, usedDirectory = false;
+    let retainedViewer;
     const noteDiscovery = discovery => {
         if (discovery === 'manifest') usedManifest = true;
         if (discovery === 'directory') usedDirectory = true;
@@ -2709,6 +3051,17 @@ async function loadGallery({ preserveView = true, forceCacheClear = false, silen
     if (retryPublishedManifest && !(reuseListings && persistentManifestState?.index)) resetPersistentManifest({ cacheBust: forceCacheClear });
     setScanStatus(retryPublishedManifest ? 'Loading library…' : 'Scanning folders…');
     try {
+        const refreshExclusions = refreshHidden || forceCacheClear || automatic;
+        if (refreshExclusions) refreshBrowserHidden(activeSource);
+        let hiddenChanged = false;
+        if (!sharedHiddenReady) {
+            // A replacement scan must wait for the same initial exclusions.
+            initialSharedHidden ??= loadSharedHidden().finally(() => { sharedHiddenReady = true; });
+            hiddenChanged = await initialSharedHidden;
+        } else if (refreshExclusions) hiddenChanged = await loadSharedHidden(session.signal);
+        if (!current()) return;
+        hiddenChanged = rebuildHiddenUrls() || hiddenChanged;
+        if (hiddenChanged) applyHiddenVisibility();
         const listing = await scanDirectory(folder, {
             signal: session.signal, bypassCache: forceCacheClear, onDiscovery: noteDiscovery, listingCache,
             includeFolderDates: mode === 'folders', manifestMetadata, recheckDeleted: forceCacheClear
@@ -2792,6 +3145,7 @@ async function loadGallery({ preserveView = true, forceCacheClear = false, silen
         if (!current()) return;
         // A viewer failure may have confirmed deletion while date lookups ran.
         let sortedFiles = excludeConfirmedDeletions(sorted.files);
+        if (activeHiddenUrls.size || activeHiddenFolders.size) sortedFiles = sortedFiles.filter(file => !isManuallyHidden(file));
         const revealed = revealFilteredCompanions(sortedFiles, filterFolders, manifestMetadata);
         if (revealed !== sortedFiles) {
             sortedFiles = insertRevealedMedia(sortedFiles, revealed.slice(sortedFiles.length), fileOrder,
@@ -2805,7 +3159,10 @@ async function loadGallery({ preserveView = true, forceCacheClear = false, silen
         const wasGrid = isGridViewActive;
         const changed = JSON.stringify(sortedFiles) !== JSON.stringify(mediaFiles) ||
             JSON.stringify(sortedFolders) !== JSON.stringify(subfolders);
-        const advanceShuffle = preserveView && !wasGrid && shuffleEnabled;
+        // A viewer opened from this scan's preview supersedes its initial grid intent.
+        const previewPublished = progressive && (directFiles.length > 0 || lastPublish > 0);
+        const keepViewerOpen = !wasGrid && (preserveView || previewPublished);
+        const advanceShuffle = keepViewerOpen && shuffleEnabled;
         const retained = replaceMediaFiles(sortedFiles, mediaFiles[currentIndex], { advanceShuffle });
         subfolders = sortedFolders;
         galleryFolderDates = listing.folderDates ?? null;
@@ -2831,7 +3188,8 @@ async function loadGallery({ preserveView = true, forceCacheClear = false, silen
             (usedManifest ? 'Using published library' :
                 `Folders scanned ${new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}`),
             Boolean(result.failedFolders.length));
-        if (!preserveView || (wasGrid && (changed || forceCacheClear || optionsChanged)) || !mediaFiles.length) {
+        if ((!preserveView && !keepViewerOpen) || !mediaFiles.length ||
+            (wasGrid && (changed || forceCacheClear || optionsChanged || hiddenChanged))) {
             renderGridView();
         } else if (!wasGrid && !retained) {
             const playback = { automaticPlayback: slideshowPlaying };
@@ -2839,6 +3197,7 @@ async function loadGallery({ preserveView = true, forceCacheClear = false, silen
             else enterFullScreenViewer(currentIndex, playback);
         } else if (!wasGrid) {
             mediaIndex.textContent = `${currentIndex + 1} / ${mediaFiles.length}`;
+            retainedViewer = viewerSession;
         }
         updatePhotoInfoAvailability();
         if (selections.files || selections.folders) {
@@ -2874,11 +3233,14 @@ async function loadGallery({ preserveView = true, forceCacheClear = false, silen
         if (warningOverlay.style.display === 'flex' || (!mediaFiles.length && !subfolders.length)) showWarning(true);
         return false;
     } finally {
+        session.directoryFolders?.clear();
         if (scanSession === session) {
             setRuntimeDiscoveryMode(isManifestOnlySource() ? 'manifest'
                 : usedDirectory ? 'directory'
                 : usedManifest ? 'manifest'
                 : usesPublishedManifest() ? 'pending' : 'directory');
+            // Resolve the retained video's poster using the finalized discovery mode.
+            if (retainedViewer && retainedViewer === viewerSession) updateMediaBackdrop();
             isScanning = false;
             thumbnailGrid.setAttribute('aria-busy', 'false');
             btnRefreshGrid.disabled = btnFileSort.disabled = btnFolderSort.disabled = false;
@@ -3141,6 +3503,7 @@ async function pollManualRefreshOutcome(generation = workerStatusGeneration, sig
 async function requestRefresh() {
     if (workerStatusPendingCompletion && isPublishedManifestActive()) { await applyPublishedRefresh(workerStatusLastPayload); return; }
     if (!activeSource?.refreshUrl || !isPublishedManifestActive()) { await loadGallery({ preserveView: true, forceCacheClear: true }); return; }
+    if (refreshBrowserHidden(activeSource)) await refreshHiddenGallery();
     if (manualRefreshRequest && !manualRefreshRequest.completed && !manualRefreshRequest.retryable) return;
     const sourceId = activeSource.id;
     const existing = manualRefreshRequest?.retryable && manualRefreshRequest.sourceId === sourceId
@@ -3336,7 +3699,14 @@ function watchThumbnail(element, item, videoThumbnail = false) {
     session?.cleanups.add(cleanup);
 }
 
-function showWarning(show, { filteredEmpty = false } = {}) {
+function visibleParentFolder(folder) {
+    let parent = parentFolder(folder);
+    while (parent && underHiddenFolder(currentDirectoryUrl(parent))) parent = parentFolder(parent);
+    return parent;
+}
+
+function showWarning(show, { filteredEmpty = false, hiddenEmpty = false } = {}) {
+    $('btn-warning-hidden').hidden = !show || !hiddenEmpty || !activeSource?.allowHide || !controlsEnabled;
     warningOverlay.style.display = show ? 'flex' : 'none';
     if (!show) return;
     const previous = $('btn-warning-previous');
@@ -3344,8 +3714,10 @@ function showWarning(show, { filteredEmpty = false } = {}) {
     const recovery = missingFolderRecovery;
     const manifestState = isManifestOnlySource();
     const hideSetupHelp = Boolean(filteredEmpty || recovery || emptyFolderNotice || manifestFailureNotice || manifestState);
-    previous.textContent = recovery ? 'Parent folder' : 'Previous location';
-    previous.hidden = recovery ? !recovery.parent : warningReturnFolder === null || warningReturnFolder === currentFolder;
+    const insideHiddenFolder = hiddenEmpty && currentFolder && underHiddenFolder(currentDirectoryUrl());
+    previous.textContent = insideHiddenFolder ? 'Visible parent folder' : recovery ? 'Parent folder' : 'Previous location';
+    previous.hidden = insideHiddenFolder ? !visibleParentFolder(currentFolder)
+        : recovery ? !recovery.parent : warningReturnFolder === null || warningReturnFolder === currentFolder;
     root.hidden = recovery ? false : !currentFolder;
     btnRetryWarning.hidden = Boolean(recovery);
     btnRetryWarning.textContent = manifestState ? 'Refresh' : 'Scan Again';
@@ -3527,8 +3899,43 @@ function renderGridView() {
             <div class="album-name">${escapeHtml(folder)}</div>
             <div class="album-subtitle">Open album</div>`;
         item.addEventListener('click', () => navigateToFolder(albumFolder));
-        albumCards.set(folder, item);
-        thumbnailGrid.appendChild(item);
+        if (activeSource.allowHide && !tvModeEnabled) {
+            const card = document.createElement('div');
+            card.className = 'album-card-actions';
+            const menu = document.createElement('details');
+            menu.className = 'album-overflow';
+            const toggle = document.createElement('summary');
+            toggle.className = 'btn btn-secondary ff-btn ff-btn-icon';
+            toggle.textContent = '⋮';
+            toggle.setAttribute('aria-label', 'Album options for ' + folder);
+            const hide = document.createElement('button');
+            hide.className = 'btn btn-secondary album-hide';
+            hide.type = 'button';
+            hide.textContent = 'Hide folder';
+            hide.addEventListener('click', () => {
+                menu.open = false;
+                confirmHideItem(albumFolder + '/', toggle);
+            });
+            menu.addEventListener('keydown', event => {
+                if (event.key !== 'Escape' || !menu.open) return;
+                event.preventDefault();
+                menu.open = false;
+                toggle.focus();
+            });
+            menu.appendChild(toggle);
+            menu.appendChild(hide);
+            item.addEventListener('contextmenu', event => {
+                event.preventDefault();
+                confirmHideItem(albumFolder + '/', item);
+            });
+            card.appendChild(item);
+            card.appendChild(menu);
+            albumCards.set(folder, card);
+            thumbnailGrid.appendChild(card);
+        } else {
+            albumCards.set(folder, item);
+            thumbnailGrid.appendChild(item);
+        }
         observeAlbum(item);
     });
 
@@ -4005,7 +4412,7 @@ function showMedia(index, { preservePhotoInfo = false, automaticPlayback = false
         videoMode: 'original', videoFallbackAttempted: false, heicFallbackAttempted: false,
         autoplayMuted: false, autoplayRetried: false };
     viewerSession = session;
-    const loadId = ++mediaLoadId;
+    const loadId = session.loadId = ++mediaLoadId;
     const isCurrent = () => loadId === mediaLoadId && !isGridViewActive && !session.controller.signal.aborted;
     // A later Play click cannot reauthorize an autoplay attempt made before Pause.
     const pauseVersion = slideshowPauseVersion;
@@ -4023,7 +4430,7 @@ function showMedia(index, { preservePhotoInfo = false, automaticPlayback = false
     reclassifiedVideoActive = false;
     cancelSlideshowTimer();
     currentIndex = (index + mediaFiles.length) % mediaFiles.length;
-    const filepath = mediaFiles[currentIndex];
+    const filepath = session.file = mediaFiles[currentIndex];
     let originalCheck;
     let handlingFailure = false;
     const checkOriginal = () => originalCheck ??= originalAvailability(filepath, session.controller.signal);
@@ -4074,6 +4481,13 @@ function showMedia(index, { preservePhotoInfo = false, automaticPlayback = false
             updateMediaActions(filepath, filename, true);
         }
         if (objectUrl) session.controller.signal.addEventListener('abort', () => URL.revokeObjectURL(objectUrl), { once: true });
+        session.backdropVideoReady = false;
+        updateMediaBackdrop();
+        video.onloadedmetadata = () => {
+            if (!isCurrent() || mediaFailed) return;
+            session.backdropVideoReady = true;
+            updateMediaBackdrop();
+        };
         watch();
         video.src = source;
         video.style.display = 'block';
@@ -4141,7 +4555,7 @@ function showMedia(index, { preservePhotoInfo = false, automaticPlayback = false
             }
             reportPlayFailure(err);
         });
-        video.onended = () => { if (isCurrent() && slideshowPlaying) nextSlideshowMedia(); };
+        video.onended = () => { if (isCurrent() && slideshowPlaying && !$('hide-media-dialog')?.open) nextSlideshowMedia(); };
         video.ontimeupdate = () => {
             if (!isCurrent()) return;
             if (video.currentTime !== session.progress) { session.progress = video.currentTime; clearWatchdog(); if (!video.paused) watch(); }
@@ -4170,6 +4584,7 @@ function showMedia(index, { preservePhotoInfo = false, automaticPlayback = false
             img.style.display = 'block'; mediaTitle.textContent = displayName;
             applyImageRotation();
             if (slideshowPlaying) startSlideshowTimer();
+            updateMediaBackdrop(true);
         };
         img.onerror = async () => {
             if (!isCurrent()) return;
@@ -4295,7 +4710,7 @@ function showMediaError(kind, filepath, error) {
 }
 
 function scheduleErrorAdvance() {
-    if (!photoInfoPanel.hidden) return;
+    if (!photoInfoPanel.hidden || $('hide-media-dialog')?.open) return;
     cancelSlideshowTimer();
     $('media-error-status').textContent = slideshowPlaying
         ? (mediaFiles.length > 1 ? 'Slideshow continues: skipping this file in 3 seconds.' : 'Slideshow continues: retrying this file in 3 seconds.')
@@ -4461,11 +4876,155 @@ function toggleShuffle() {
     savePreferences({ shuffle: shuffleEnabled });
 }
 
+// Bake once per item into a small bitmap. The scaled canvas needs no CSS filter
+// during playback and never holds another full-size copy of the foreground.
+const BACKDROP_LONG_EDGE = 320;
+const BACKDROP_FALLBACK_EDGE = 24;
+const BACKDROP_DELAY = 32;
+const BACKDROP_POSTER_TIMEOUT = 5000;
+
+function drawMediaBackdrop(image, rotation) {
+    const context = backdropCanvas.getContext('2d');
+    if (!context || !image.naturalWidth || !image.naturalHeight) return false;
+    const rotated = rotation % 180 !== 0;
+    const canBlur = 'filter' in context;
+    const limit = canBlur ? BACKDROP_LONG_EDGE : BACKDROP_FALLBACK_EDGE;
+    const scale = Math.min(1, limit / Math.max(image.naturalWidth, image.naturalHeight));
+    const width = Math.max(1, Math.round(image.naturalWidth * scale));
+    const height = Math.max(1, Math.round(image.naturalHeight * scale));
+    backdropCanvas.width = rotated ? height : width;
+    backdropCanvas.height = rotated ? width : height;
+    try {
+        context.save();
+        context.imageSmoothingQuality = 'high';
+        context.translate(backdropCanvas.width / 2, backdropCanvas.height / 2);
+        context.rotate(rotation * Math.PI / 180);
+        const shorterEdge = Math.min(width, height);
+        const radius = shorterEdge * 0.04;
+        // Extend the image past the filter's edge to keep the viewport corners solid.
+        const overscan = canBlur ? 1 + 6 * radius / shorterEdge : 1;
+        if (canBlur) context.filter = `blur(${radius}px)`;
+        context.drawImage(image, -width * overscan / 2, -height * overscan / 2,
+            width * overscan, height * overscan);
+        context.restore();
+        context.fillStyle = 'rgba(0, 0, 0, .46)';
+        context.fillRect(0, 0, backdropCanvas.width, backdropCanvas.height);
+        return true;
+    } catch {
+        backdropCanvas.width = backdropCanvas.height = 1;
+        return false;
+    }
+}
+
+function clearMediaBackdrop() {
+    const state = viewerSession?.backdrop;
+    if (!state) return;
+    clearTimeout(state.timer);
+    state.cancelPoster?.();
+    viewerSession.backdrop = null;
+    backdropCanvas.hidden = true;
+    backdropCanvas.width = backdropCanvas.height = 1;
+}
+
+function loadBackdropPoster(state, paint) {
+    const poster = document.createElement('img');
+    poster.fetchPriority = 'low';
+    poster.decoding = 'async';
+    const timeout = setTimeout(() => finish(false), BACKDROP_POSTER_TIMEOUT);
+    const finish = loaded => {
+        if (!state.cancelPoster) return;
+        state.cancelPoster = null;
+        clearTimeout(timeout);
+        poster.onload = poster.onerror = null;
+        if (loaded) paint(poster);
+        poster.removeAttribute('src');
+    };
+    state.cancelPoster = () => finish(false);
+    poster.onload = () => finish(true);
+    poster.onerror = () => finish(false);
+    poster.src = state.key;
+}
+
+function updateMediaBackdrop(resize = false) {
+    const session = viewerSession;
+    if (!session) return;
+    if (resize && session.backdrop) session.backdrop.width = session.backdrop.height = 0;
+    const photo = isPhotoActive();
+    if (blurredBackground === 'off' || isGridViewActive || mediaFailed ||
+        (!photo && blurredBackground !== 'all')) {
+        clearMediaBackdrop();
+        return;
+    }
+    if (imageMode !== 'fit' || (photo ? !imageReady : !session.backdropVideoReady)) {
+        if (session.backdrop) {
+            session.backdrop.needed = false;
+            backdropCanvas.hidden = true;
+        }
+        return;
+    }
+
+    let key = imageRotation;
+    if (!photo) {
+        if (runtimeDiscoveryMode === 'pending') {
+            // Keep the current poster through refresh, or use one already discovered for this video.
+            key = session.backdrop?.key ?? persistentThumbnailUrls.get(session.file);
+            if (!key && scanSession?.directoryFolders?.size && !scanSession.signal.aborted) {
+                const relative = settingsApi.relativeMediaPath(activeSource, session.file);
+                if (relative && scanSession.directoryFolders.has(parentFolder(relative))) {
+                    key = persistentThumbnailUrl(session.file);
+                }
+            }
+        } else {
+            // Directory sources can use the same thumbnail convention as the grid.
+            key = persistentThumbnailUrls.has(session.file) || runtimeDiscoveryMode === 'directory'
+                ? persistentThumbnailUrl(session.file) : null;
+        }
+        if (!key || key === session.file || isVideoFile(new URL(key).pathname)) {
+            clearMediaBackdrop();
+            return;
+        }
+    }
+    if (session.backdrop?.key !== key) clearMediaBackdrop();
+    const state = session.backdrop ??= { key, timer: null, attempted: false, painted: false };
+    if (!state.width || !state.height) {
+        state.width = viewport.clientWidth;
+        state.height = viewport.clientHeight;
+    }
+    let width = photo ? img.naturalWidth : video.videoWidth;
+    let height = photo ? img.naturalHeight : video.videoHeight;
+    if (photo && imageRotation % 180) [width, height] = [height, width];
+    const scale = Math.min(state.width / width, state.height / height) * (photo ? zoom : 1);
+    const coversViewport = width * scale >= state.width + (photo ? 2 * Math.abs(panX) : 0) - 1 &&
+        height * scale >= state.height + (photo ? 2 * Math.abs(panY) : 0) - 1;
+    state.needed = Boolean(width && height && state.width && state.height && !coversViewport);
+    const hide = !state.needed || !state.painted;
+    if (backdropCanvas.hidden !== hide) backdropCanvas.hidden = hide;
+    if (!state.needed || state.attempted || state.timer !== null) return;
+
+    const current = () => session === viewerSession && session.loadId === mediaLoadId &&
+        session.backdrop === state && !session.controller.signal.aborted;
+    // Give the foreground a paint opportunity before doing decorative work.
+    state.timer = setTimeout(() => {
+        state.timer = null;
+        if (!current() || !state.needed) return;
+        state.attempted = true;
+        const paint = image => {
+            if (!current()) return;
+            if (!state.needed) { state.attempted = false; return; }
+            state.painted = drawMediaBackdrop(image, photo ? key : 0);
+            backdropCanvas.hidden = !state.painted;
+        };
+        if (photo) paint(img);
+        else loadBackdropPoster(state, paint);
+    }, BACKDROP_DELAY);
+}
+
 function applyTransform() {
     container.style.transform = `translate(${panX}px, ${panY}px) scale(${zoom})`;
     const changed = zoom !== 1.0 || panX !== 0 || panY !== 0;
     btnResetZoom.disabled = !changed;
     container.classList.toggle('grabbing-mode', changed);
+    if (blurredBackground !== 'off') updateMediaBackdrop();
 }
 function resetZoomAndPan() { cancelTouchGesture(); zoom = 1.0; panX = 0; panY = 0; applyTransform(); }
 function applyImageRotation() {
@@ -4499,15 +5058,19 @@ function rotateImage() {
     applyImageRotation();
 }
 
-function toggleImageMode() {
-    imageMode = imageMode === 'fit' ? 'original' : 'fit';
-    updateControlStates();
+function applyViewerImageSizing() {
     if (isPhotoActive()) {
         img.classList.remove('mode-fit', 'mode-original');
         img.classList.add(imageMode === 'fit' ? 'mode-fit' : 'mode-original');
         resetZoomAndPan();
         applyImageRotation();
-    }
+    } else if (blurredBackground !== 'off') updateMediaBackdrop();
+}
+
+function toggleImageMode() {
+    imageMode = imageMode === 'fit' ? 'original' : 'fit';
+    updateControlStates();
+    applyViewerImageSizing();
     savePreferences({ imageMode });
 }
 
@@ -4531,13 +5094,136 @@ function handleWheel(e) {
     applyTransform();
 }
 
+
+let confirmHideItem;
+
+function bindHideConfirmation() {
+    const dialog = $('hide-media-dialog');
+    const confirm = $('btn-hide-confirm'), cancel = $('btn-hide-cancel');
+    const deviceScope = $('hide-scope-all'), localScope = $('hide-scope-browser');
+    let opened, busy = false;
+    confirmHideItem = (path, returnFocus) => {
+        if (!controlsEnabled || tvModeEnabled || !activeSource.allowHide || opened) return;
+        const source = activeSource;
+        const folder = path.endsWith('/');
+        const bare = folder ? path.slice(0, -1) : path;
+        const previous = { file: !isGridViewActive && mediaFiles[currentIndex], videoPlaying: !isGridViewActive && !video.paused };
+        const state = { source, path, folder, previous, returnFocus, session: hiddenLibrary(source).sessionOnly };
+        opened = state;
+        setViewerOptionsOpen(false);
+        if (previous.file) {
+            cancelSlideshowTimer();
+            video.pause();
+            showUI();
+            if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
+        }
+        $('hide-media-title').textContent = folder ? 'Hide folder from gallery?' : 'Hide from gallery?';
+        $('hide-item-name').textContent = bare.slice(bare.lastIndexOf('/') + 1);
+        $('hide-item-parent').textContent = parentFolder(bare) || source.label;
+        $('hide-item-help').textContent = folder
+            ? 'This folder and its contents will stay on disk. Restore visibility under Options → Hidden Items.'
+            : 'The original file will stay on disk. Restore visibility under Options → Hidden Items.';
+        $('hide-item-status').textContent = state.session ? 'Browser changes apply for this session.' : '';
+        $('hide-scope').hidden = true;
+        localScope.checked = true;
+        deviceScope.checked = false;
+        confirm.textContent = state.session ? 'Hide for this session' : 'Hide';
+        confirm.disabled = cancel.disabled = false;
+        dialog.showModal();
+        cancel.focus?.();
+        void resilience.request('./folderframe-api/capabilities', { body: 'json', timeout: 3000, cache: 'no-store' })
+            .then(capability => {
+                if (opened === state && !busy && capability?.hiddenFiles === true) $('hide-scope').hidden = false;
+            }).catch(() => {});
+    };
+    localScope.onchange = deviceScope.onchange = () => {
+        const session = opened?.session && localScope.checked;
+        confirm.textContent = session ? 'Hide for this session' : 'Hide';
+        $('hide-item-status').textContent = session ? 'Browser changes apply for this session.' : '';
+    };
+    cancel.onclick = () => { if (!busy) dialog.close(); };
+    dialog.oncancel = event => { if (busy) event.preventDefault(); };
+    dialog.onclose = () => {
+        const state = opened;
+        opened = null;
+        const previous = state?.previous;
+        if (previous?.file && !isGridViewActive) {
+            if (slideshowPlaying) setSlideshowPlaying(true);
+            else if (previous.file === mediaFiles[currentIndex] && previous.videoPlaying && !isPhotoActive()) {
+                video.play().catch(() => {});
+            }
+        }
+        if (!isGridViewActive) resetIdleTimer();
+        const focus = state?.returnFocus?.isConnected ? state.returnFocus : isGridViewActive
+            ? ($('btn-warning-hidden').hidden ? btnGridOptions : $('btn-warning-hidden')) : btnViewerOptions;
+        focus.focus?.({ preventScroll: true });
+    };
+    confirm.onclick = async () => {
+        const state = opened;
+        if (!state || busy || activeSource !== state.source || !activeSource.allowHide || tvModeEnabled || !controlsEnabled) return;
+        busy = true;
+        confirm.disabled = cancel.disabled = true;
+        const shared = !$('hide-scope').hidden && deviceScope.checked;
+        const { path, source } = state;
+        try {
+            let undo;
+            const removal = { add: [], remove: [path] };
+            if (shared) {
+                const snapshot = await hiddenEditorRequest();
+                const saved = await saveSharedHidden(snapshot.revision, { [source.id]: { add: [path], remove: [] } });
+                const added = saved.added?.[source.id];
+                if (Array.isArray(added) && added.includes(path)) {
+                    undo = () => saveSharedHidden(saved.revision, { [source.id]: removal });
+                }
+            } else {
+                refreshBrowserHidden(source);
+                if (hiddenStorage(source).paths.has(path)) {
+                    await refreshHiddenGallery();
+                } else {
+                    const saved = await saveBrowserHidden(source, { add: [path], remove: [] }, state.session);
+                    undo = () => saveBrowserHidden(source, removal, state.session, saved);
+                }
+            }
+            dialog.close();
+            hiddenFeedback(undo ? (state.folder ? 'Folder hidden.' : 'File hidden.') : 'Item is already hidden.', undo);
+        } catch (error) {
+            $('hide-item-status').textContent = error.message;
+            if (!shared && error.sessionAvailable) {
+                state.session = true;
+                confirm.textContent = 'Hide for this session';
+            }
+        } finally {
+            busy = false;
+            confirm.disabled = cancel.disabled = false;
+        }
+    };
+    $('btn-hide-media').addEventListener('click', () => {
+        if (isGridViewActive || !mediaFiles[currentIndex]) return;
+        confirmHideItem(settingsApi.relativeMediaPath(activeSource, mediaFiles[currentIndex]), btnViewerOptions);
+    });
+}
+
 function setupEventListeners() {
+    bindHideConfirmation();
     video.addEventListener('volumechange', rememberViewerVideoMute);
+    video.addEventListener('resize', () => { if (blurredBackground === 'all') updateMediaBackdrop(); });
     let aboutPlayback = null;
-    window.FolderFrameOptions?.init({
+    hiddenOptions = window.FolderFrameOptions?.init({
         browserContext, applyBrowserPreferences, applyDeploymentDefaults,
+        hiddenLibrary, knownHiddenPaths, saveBrowserHidden, saveSharedHidden, hiddenEditorRequest,
+        libraries: () => galleryConfig.sources,
         onOpen: () => setGridOptionsOpen(false),
         validManifest: validManifestForOptions
+    });
+    window.addEventListener('storage', async event => {
+        if (event.storageArea && event.storageArea !== localStorage) return;
+        if (event.key !== null && !event.key?.startsWith('folderframe.hidden:')) return;
+        let activeChanged = false;
+        for (const source of galleryConfig.sources) {
+            if ((event.key === null || hiddenStorage(source).key === event.key) &&
+                refreshBrowserHidden(source) && source.id === activeSource.id) activeChanged = true;
+        }
+        if (activeChanged) await refreshHiddenGallery();
     });
     window.FolderFrameAbout?.init({
         onOpen() {
@@ -4646,7 +5332,8 @@ function setupEventListeners() {
     document.addEventListener('fullscreenchange', handleFullscreenChange);
     btnRetryWarning.addEventListener('click', () => loadGallery({ preserveView: false, forceCacheClear: true }));
     $('btn-warning-previous').addEventListener('click', () => {
-        const target = missingFolderRecovery ? missingFolderRecovery.parent : warningReturnFolder;
+        const target = currentFolder && underHiddenFolder(currentDirectoryUrl()) ? visibleParentFolder(currentFolder)
+            : missingFolderRecovery ? missingFolderRecovery.parent : warningReturnFolder;
         if (target !== null) return navigateToFolder(target);
     });
     $('btn-warning-root').addEventListener('click', () => navigateToFolder(''));
@@ -4658,7 +5345,7 @@ function setupEventListeners() {
     $('btn-next-media-error').addEventListener('click', nextMedia);
 
     window.addEventListener('keydown', e => {
-        if ($('about-dialog')?.open || $('options-dialog')?.open || !controlsEnabled) return;
+        if ($('about-dialog')?.open || $('options-dialog')?.open || $('hide-media-dialog')?.open || !controlsEnabled) return;
         if (e.defaultPrevented || e.isComposing || e.ctrlKey || e.altKey || e.metaKey) return;
         if (e.key === 'Escape') {
             const [menu, opener, setOpen] = isGridViewActive
@@ -4731,6 +5418,7 @@ function setupEventListeners() {
             sizeOptionsMenu(gridOptionsMenu);
             sizeOptionsMenu(viewerOptionsMenu);
             if (!isGridViewActive && isPhotoActive()) applyImageRotation();
+            if (blurredBackground !== 'off') updateMediaBackdrop(true);
         });
     });
     window.addEventListener('click', event => {
@@ -4805,7 +5493,10 @@ async function toggleTvMode() {
     if (tvModeEnabled) {
         stopWorkerStatusPolling();
         renderWorkerStatus(workerStatusLastPayload);
-        imageMode = 'fit';
+        if (imageMode !== 'fit') {
+            imageMode = 'fit';
+            if (!isGridViewActive) applyViewerImageSizing();
+        }
         setShuffleEnabled(true);
         autoRefreshEnabled = true;
         updateControlStates();
@@ -5012,7 +5703,7 @@ function cancelSlideshowTimer() {
 function startSlideshowTimer() {
     if (mediaFailed) { scheduleErrorAdvance(); return; }
     cancelSlideshowTimer();
-    if (!imageReady || mediaFailed || isGridViewActive || !photoInfoPanel.hidden) return;
+    if (!imageReady || mediaFailed || isGridViewActive || !photoInfoPanel.hidden || $('hide-media-dialog')?.open) return;
     slideProgress = 0;
     progressBar.style.width = '0%';
 
@@ -5043,6 +5734,7 @@ function startSlideshowTimer() {
 
 function handleFullscreenChange() {
     updateFullscreenButton();
+    if (blurredBackground !== 'off') updateMediaBackdrop(true);
     if (!document.fullscreenElement && tvModeEnabled) {
         tvModeEnabled = false;
         stopSlideshow();

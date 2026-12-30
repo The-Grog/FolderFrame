@@ -25,7 +25,8 @@ class IncrementalCacheTests(unittest.TestCase):
             (self.media / folder).mkdir()
             Image.new("RGB", (8, 8)).save(self.media / folder / "photo.jpg")
         (self.media / "one/clip.mp4").write_bytes(b"synthetic video")
-        def poster(source, target, *args):
+        def poster(source, target, *args, ffprobe_path=None):
+            self.assertIsNone(ffprobe_path, "manifest scans already resolve duration")
             target.parent.mkdir(parents=True, exist_ok=True)
             Image.new("RGB", (8, 8)).save(target, "WEBP")
         for patch in (mock.patch.object(G.shutil, "which", side_effect=lambda name: name),
