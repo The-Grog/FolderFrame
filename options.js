@@ -15,7 +15,8 @@
         Libraries: [
             ['label', 'Display name', 'text', 'The library ID and media path stay the same.'],
             ['discoveryMode', 'Discovery', [['auto', 'Automatic'], ['directory', 'Directory'], ['manifest', 'Manifest only']]],
-            ['scanCache', 'Cache directory scans', onOff], ...filters
+            ['scanCache', 'Cache directory scans', onOff],
+            ['allowHide', 'Allow manual hiding', onOff, 'Allow hiding files and folders in this library. Existing exclusions remain active.'], ...filters
         ],
         Gallery: [
             ['source', 'Starting library', 'sources'],
@@ -98,13 +99,364 @@
         const rail = byId('rail'), picker = byId('picker'), content = byId('content');
         const save = byId('save'), status = byId('status'), reload = byId('reload');
         const endpoint = './folderframe-api/config';
+
+        const hiddenSection = 'Hidden Items';
+        let hiddenLibraryId, hiddenPanels, hiddenEditorEnabled, hiddenSnapshot, hiddenLoading, hiddenLoadError;
+        const hiddenDirty = () => [...(hiddenPanels?.values() || [])].some(panel => panel.dirty);
+        function hiddenContext() {
+            const sources = hooks.libraries();
+            const source = sources.find(item => item.id === hiddenLibraryId) || sources[0];
+            const key = (deployment ? 'shared:' : 'browser:') + source.id;
+            if (!hiddenPanels.has(key)) hiddenPanels.set(key, {
+                query: '', kind: 'all', page: 0, selected: new Set(), dirty: 0, paste: '', choices: new Map()
+            });
+            const panel = hiddenPanels.get(key);
+            const lists = hooks.hiddenLibrary(source);
+            const base = deployment ? hiddenSnapshot?.lists.get(source.id) || (hiddenSnapshot ? new Set() : lists.shared)
+                : lists.browser;
+            // Keep unsaved browser edits when another tab changes the saved list.
+            if (!deployment && panel.draft && panel.base !== base) {
+                const { add, remove } = api.hiddenEdits(panel.base, panel.draft);
+                panel.base = base;
+                panel.draft = new Set(base);
+                panel.dirty = 0;
+                for (const path of remove) if (panel.draft.delete(path)) panel.dirty++;
+                for (const path of add) {
+                    if (!panel.draft.has(path)) { panel.draft.add(path); panel.dirty++; }
+                }
+            }
+            const editable = lists.canEdit && (!deployment || Boolean(hiddenSnapshot));
+            return { sources, source, panel, lists, editable, paths: panel.draft || base, base };
+        }
+
+        function draftHidden(view, paths, present) {
+            if (!view.editable) return;
+            const { panel } = view;
+            if (!panel.draft) {
+                panel.base = view.base;
+                panel.draft = new Set(view.base);
+            }
+            for (const path of paths) {
+                const had = panel.draft.has(path), originally = panel.base.has(path);
+                if (had === present) continue;
+                if (present) panel.draft.add(path);
+                else { panel.draft.delete(path); panel.selected.delete(path); }
+                panel.dirty += present === originally ? -1 : 1;
+            }
+            view.paths = panel.draft;
+            panel.orderRevision = (panel.orderRevision || 0) + 1;
+            status.textContent = panel.dirty ? 'Unsaved hidden item changes' : '';
+            updateActions();
+        }
+
+        async function loadHiddenEditor() {
+            if (!hiddenEditorEnabled || hiddenSnapshot || hiddenLoading) return;
+            const id = generation;
+            hiddenLoading = true;
+            hiddenLoadError = '';
+            if (section === hiddenSection && deployment) render();
+            try {
+                const data = await hooks.hiddenEditorRequest();
+                if (generation === id) hiddenSnapshot = data;
+            } catch (error) {
+                if (generation === id) hiddenLoadError = error.message;
+            } finally {
+                if (generation === id) {
+                    hiddenLoading = false;
+                    if (section === hiddenSection && deployment) render();
+                }
+            }
+        }
+
+        function renderHiddenItems() {
+            const view = hiddenContext();
+            const { sources, source, panel, editable, lists } = view;
+            const inherited = deployment ? new Set() : lists.shared;
+            const container = element('section', null, 'hidden-panel');
+            const nameFor = path => {
+                const bare = path.endsWith('/') ? path.slice(0, -1) : path;
+                return bare.slice(bare.lastIndexOf('/') + 1);
+            };
+            const control = (label, input) => {
+                const group = element('label', label);
+                input.setAttribute('aria-label', label);
+                group.append(input);
+                return group;
+            };
+            const button = (label, handler) => {
+                const result = element('button', label, 'btn btn-secondary');
+                result.type = 'button';
+                result.onclick = handler;
+                return result;
+            };
+            const library = element('select');
+            for (const item of sources) library.add(new Option(item.label, item.id));
+            library.value = source.id;
+            library.onchange = () => {
+                hiddenLibraryId = library.value;
+                render();
+                byId('fields').querySelector('select')?.focus();
+            };
+            const search = element('input');
+            search.type = 'search';
+            search.value = panel.query;
+            search.placeholder = 'Filename or folder path';
+            const kind = element('select');
+            for (const [value, label] of [['all', 'All'], ['files', 'Files'], ['folders', 'Folders']]) {
+                kind.add(new Option(label, value));
+            }
+            kind.value = panel.kind;
+            const toolbar = element('div', null, 'hidden-toolbar');
+            toolbar.append(control('Library', library), control('Search hidden items', search), control('Item type', kind));
+            container.append(toolbar);
+            const count = element('p', null, 'hidden-count');
+            count.setAttribute('role', 'status');
+            const rows = element('div', null, 'hidden-list');
+            const pager = element('div', null, 'hidden-actions hidden-pager');
+            const selectAll = element('input');
+            selectAll.type = 'checkbox';
+            const selection = element('label', 'Select all results', 'hidden-select-all');
+            selection.prepend(selectAll);
+            const note = element('p');
+            note.setAttribute('role', 'status');
+            note.textContent = !source.allowHide ? 'Hiding is disabled for this library. The list still applies.'
+                : !lists.canEdit ? 'Hidden items are read-only in this mode. The list still applies.'
+                : deployment ? (hiddenLoading ? 'Loading shared hidden items…' :
+                    hiddenLoadError || (!editable ? 'Shared items are read-only here.' : 'Shared exclusions apply on all devices.'))
+                    : lists.warning || (lists.sessionOnly || panel.forceSession ? 'Browser changes apply for this session.'
+                        : 'Shared exclusions can only be removed in Deployment defaults.');
+            container.append(note, count, selection, rows, pager);
+
+            const copyText = element('textarea');
+            copyText.readOnly = true;
+            copyText.hidden = true;
+            copyText.setAttribute('aria-label', 'Copy hidden items as text');
+            const copy = async lines => {
+                const output = lines.join('\n');
+                try {
+                    if (!navigator.clipboard?.writeText) throw new Error();
+                    await navigator.clipboard.writeText(output);
+                    copyText.hidden = true;
+                    status.textContent = 'Copied ' + lines.length + ' items.';
+                } catch {
+                    copyText.value = output;
+                    copyText.hidden = false;
+                    copyText.focus();
+                    copyText.select();
+                    status.textContent = 'Copy the selected text using your browser or keyboard.';
+                }
+            };
+            const menu = element('details', null, 'hidden-action-menu');
+            menu.append(element('summary', 'Actions'));
+            const actionList = element('div', null, 'hidden-actions');
+            menu.append(actionList);
+            const unhideSelected = button('Unhide selected', () => {
+                draftHidden(view, panel.selected, false);
+                draw();
+            });
+            const unhideAll = button('Unhide all', () => {
+                if (!window.confirm('Remove all hidden items for this library in this scope?')) return;
+                draftHidden(view, [...view.paths], false);
+                draw();
+            });
+            const copyFiles = button('Copy selected names', () =>
+                copy([...panel.selected].map(path => nameFor(path) + (path.endsWith('/') ? '/' : ''))));
+            const copyPaths = button('Copy selected relative paths', () => copy([...panel.selected]));
+            const copyAll = button('Copy entire list', () => copy([...new Set([...view.paths, ...inherited])].sort()));
+            const importBox = element('div', null, 'hidden-import');
+            importBox.hidden = !panel.importOpen;
+            const paste = element('textarea');
+            paste.value = panel.paste;
+            paste.placeholder = 'Vacation/IMG_1234.JPG\nScreenshots/';
+            paste.setAttribute('aria-label', 'Paste hidden item paths, one per line');
+            paste.oninput = () => {
+                panel.paste = paste.value;
+                panel.review = null;
+                review.replaceChildren();
+            };
+            const review = element('div');
+            const openImport = button('Paste list', () => {
+                menu.open = false;
+                panel.importOpen = true;
+                importBox.hidden = false;
+                paste.focus();
+            });
+            openImport.disabled = !editable;
+            const drawReview = () => {
+                review.replaceChildren();
+                const result = panel.review;
+                if (!result) return;
+                review.append(element('p', result.paths.size + ' ready, ' + result.ambiguous.length + ' ambiguous, ' +
+                    result.unresolved.length + ' unresolved, ' + result.invalid.length + ' invalid.'));
+                for (const [label, entries] of [['Invalid', result.invalid], ['Unresolved', result.unresolved]]) {
+                    if (entries.length) review.append(element('p', label + ' · ' + entries.slice(0, 8).join(', ')));
+                }
+                const start = panel.reviewPage * 20;
+                for (const { name, paths } of result.ambiguous.slice(start, start + 20)) {
+                    const pick = element('select');
+                    pick.add(new Option('Skip this name', ''));
+                    for (const path of paths) pick.add(new Option(path, path));
+                    pick.value = panel.choices.get(name) || '';
+                    pick.onchange = () => {
+                        if (pick.value) panel.choices.set(name, pick.value);
+                        else panel.choices.delete(name);
+                        add.disabled = !result.paths.size && !panel.choices.size;
+                    };
+                    review.append(control('Choose a folder for ' + name, pick));
+                }
+                if (start) review.append(button('Previous ambiguous items', () => { panel.reviewPage--; drawReview(); }));
+                if (start + 20 < result.ambiguous.length) review.append(button('More ambiguous items', () => { panel.reviewPage++; drawReview(); }));
+                const add = button('Add reviewed items', () => {
+                    const additions = new Set([...result.paths, ...panel.choices.values()]);
+                    draftHidden(view, additions, true);
+                    panel.review = null;
+                    panel.paste = paste.value = '';
+                    panel.importOpen = false;
+                    importBox.hidden = true;
+                    review.replaceChildren();
+                    status.textContent = additions.size + ' reviewed items ready to save.';
+                    draw();
+                    search.focus();
+                });
+                add.disabled = !editable || (!result.paths.size && !panel.choices.size);
+                review.append(add);
+            };
+            const reviewButton = button('Review pasted list', async () => {
+                reviewButton.disabled = true;
+                try {
+                    const input = paste.value;
+                    if (input.length > api.HIDDEN_BYTE_LIMIT) throw new Error('The pasted list is too large.');
+                    const hasBareNames = input.split(/\r\n|\n|\r/).some(line => line.trim() && !/[\\/]/.test(line));
+                    const known = hasBareNames ? await hooks.knownHiddenPaths(source) : [];
+                    if (paste.value !== input) return;
+                    panel.review = api.reviewHiddenPaste(input, new Set([...known, ...view.paths, ...inherited]));
+                    panel.choices.clear();
+                    panel.reviewPage = 0;
+                    drawReview();
+                } catch (error) { status.textContent = error.message; }
+                finally { reviewButton.disabled = !editable; }
+            });
+            reviewButton.disabled = !editable;
+            importBox.append(control('One file path per line. End folder paths with /.', paste), reviewButton, review);
+            actionList.append(copyFiles, copyPaths, copyAll, openImport, unhideSelected, unhideAll);
+            container.append(menu, copyText, importBox);
+            let results = [], orderedPaths, ordered, orderedRevision;
+            const updateSelection = () => {
+                const selectedMatches = results.reduce((n, path) => n + Number(panel.selected.has(path)), 0);
+                selectAll.checked = results.length > 0 && selectedMatches === results.length;
+                selectAll.indeterminate = selectedMatches > 0 && !selectAll.checked;
+                selectAll.disabled = !results.length;
+                copyFiles.disabled = copyPaths.disabled = !panel.selected.size;
+                copyAll.disabled = !view.paths.size && !inherited.size;
+                unhideSelected.disabled = !editable || ![...panel.selected].some(path => view.paths.has(path));
+                unhideAll.disabled = !editable || !view.paths.size;
+            };
+            function draw() {
+                if (orderedPaths !== view.paths || orderedRevision !== panel.orderRevision) {
+                    orderedPaths = view.paths;
+                    orderedRevision = panel.orderRevision;
+                    ordered = [...new Set([...view.paths, ...inherited])].sort();
+                }
+                const query = panel.query.toLowerCase();
+                results = ordered.filter(path => (panel.kind === 'all' || (panel.kind === 'folders') === path.endsWith('/')) &&
+                    path.toLowerCase().includes(query));
+                panel.page = Math.min(panel.page, Math.max(0, Math.ceil(results.length / 100) - 1));
+                count.textContent = ordered.length + ' hidden items' + (results.length !== ordered.length ? ' · ' + results.length + ' matches' : '');
+                const page = results.slice(panel.page * 100, (panel.page + 1) * 100);
+                rows.replaceChildren();
+                pager.replaceChildren();
+                if (!results.length) rows.append(element('p', ordered.length ? 'No matching hidden items.' : 'No hidden items in this library.'));
+                for (const path of page) {
+                    const row = element('div', null, 'hidden-item-row');
+                    const selected = element('input');
+                    selected.type = 'checkbox';
+                    selected.checked = panel.selected.has(path);
+                    selected.setAttribute('aria-label', 'Select ' + path);
+                    selected.onchange = () => {
+                        if (selected.checked) panel.selected.add(path);
+                        else panel.selected.delete(path);
+                        updateSelection();
+                    };
+                    const caption = element('div', null, 'hidden-item-caption');
+                    const title = element('strong');
+                    if (path.endsWith('/')) {
+                        const icon = element('span', null, 'hidden-folder-icon');
+                        icon.setAttribute('aria-hidden', 'true');
+                        icon.innerHTML = '<svg viewBox="0 0 24 24" width="18" height="18"><path fill="currentColor" d="M10 4H2c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h20c1.1 0 2-.9 2-2V8c0-1.1-.9-2-2-2h-10l-2-2z"/></svg>';
+                        title.append(icon);
+                    }
+                    title.append(element('span', nameFor(path)));
+                    const bare = path.endsWith('/') ? path.slice(0, -1) : path;
+                    const parent = bare.slice(0, bare.lastIndexOf('/') + 1);
+                    caption.append(title, element('small', (parent || 'Library root') + (inherited.has(path) ? ' · Shared' : '')));
+                    row.append(selected, caption);
+                    if (editable && view.paths.has(path)) {
+                        const unhide = button('Unhide', () => {
+                            draftHidden(view, [path], false);
+                            draw();
+                            search.focus();
+                        });
+                        unhide.setAttribute('aria-label', 'Unhide ' + path);
+                        row.append(unhide);
+                    }
+                    rows.append(row);
+                }
+                if (panel.page) pager.append(button('Previous page', () => { panel.page--; draw(); search.focus(); }));
+                if ((panel.page + 1) * 100 < results.length) pager.append(button('Next page', () => { panel.page++; draw(); search.focus(); }));
+                updateSelection();
+            }
+            selectAll.onchange = () => {
+                for (const path of results) {
+                    if (selectAll.checked) panel.selected.add(path);
+                    else panel.selected.delete(path);
+                }
+                draw();
+                selectAll.focus();
+            };
+            search.oninput = () => { panel.query = search.value; panel.page = 0; draw(); };
+            kind.onchange = () => { panel.kind = kind.value; panel.page = 0; draw(); };
+            byId('fields').replaceChildren(container);
+            draw();
+            drawReview();
+        }
+
+        async function submitHiddenItems() {
+            const { source, panel, editable, lists } = hiddenContext();
+            if (!editable || !panel.dirty) return;
+            const edits = api.hiddenEdits(panel.base, panel.draft);
+            busy = true;
+            dialog.querySelector('.options-shell').inert = true;
+            byId('scope').inert = true;
+            status.textContent = 'Saving hidden items…';
+            updateActions();
+            try {
+                if (deployment) hiddenSnapshot = await hooks.saveSharedHidden(hiddenSnapshot.revision, { [source.id]: edits });
+                else await hooks.saveBrowserHidden(source, edits, lists.sessionOnly || panel.forceSession);
+                panel.base = panel.draft = null;
+                panel.dirty = 0;
+                panel.selected.clear();
+                status.textContent = !deployment && (lists.sessionOnly || panel.forceSession)
+                    ? 'Hidden items applied for this session.' : 'Hidden items saved.';
+            } catch (error) {
+                if (error.sessionAvailable) panel.forceSession = true;
+                status.textContent = error.message;
+                if (error.status === 409) reload.hidden = false;
+            } finally {
+                busy = false;
+                dialog.querySelector('.options-shell').inert = false;
+                byId('scope').inert = false;
+                render();
+                save.focus?.();
+            }
+        }
+
         let context, local, remote, edits, libraryId, section, deployment, busy, returnFocus;
         let generation = 0;
         const changedBrowserKeys = () => Object.keys({ ...local, ...context.preferences })
             .filter(key => local[key] !== context.preferences[key]);
         const localDirty = () => changedBrowserKeys().length > 0;
         const remoteDirty = () => Object.keys(edits).length > 0;
-        const dirty = () => localDirty() || remoteDirty();
+        const dirty = () => localDirty() || remoteDirty() || hiddenDirty();
         const invalidRange = () => {
             if (!deployment) return !api.validDurationRange({ ...context.source, ...local });
             return remote.runtime.sources.some(source => {
@@ -145,6 +497,13 @@
             byId('restore').disabled = !Object.keys(local).length;
             byId('browser').setAttribute('aria-pressed', String(!deployment));
             byId('deployment').setAttribute('aria-pressed', String(deployment));
+            if (section === hiddenSection) {
+                const { editable, panel, lists } = hiddenContext();
+                byId('restore').hidden = true;
+                save.disabled = busy || !editable || !panel.dirty;
+                save.textContent = deployment ? 'Save shared hidden items' :
+                    lists.sessionOnly || panel.forceSession ? 'Apply for this session' : 'Save to this browser';
+            }
         }
 
         function field(row, group, definition, model, source) {
@@ -255,6 +614,15 @@
         }
 
         function render() {
+            if (section === hiddenSection) {
+                byId('heading').textContent = section;
+                picker.value = section;
+                for (const button of rail.children) button.setAttribute('aria-current', String(button.textContent === section));
+                byId('summary').textContent = deployment ? 'Shared visibility on all devices.' : 'Browser exclusions are added to the shared list.';
+                renderHiddenItems();
+                updateActions();
+                return;
+            }
             const libraries = section === 'Libraries';
             const model = deployment ? preview(remote, edits) : { browser: context.defaults, config: { sources: [context.source] } };
             const sources = model.config.sources;
@@ -349,6 +717,7 @@
             render();
             content.scrollTop = 0;
             if (!valid()) focusInvalid();
+            if (section === hiddenSection && deployment) void loadHiddenEditor();
         }
 
         async function checkManifest() {
@@ -365,6 +734,7 @@
 
         async function submit() {
             if (busy || save.disabled) return;
+            if (section === hiddenSection) return submitHiddenItems();
             if (!deployment) {
                 if (!hooks.applyBrowserPreferences(local, !context.sessionOnly)) {
                     context.sessionOnly = true;
@@ -373,8 +743,8 @@
                     return;
                 }
                 context = hooks.browserContext();
-                if (!remoteDirty()) { dialog.close(); return; }
-                status.textContent = 'Applied here. Deployment edits are still unsaved.';
+                if (!remoteDirty() && !hiddenDirty()) { dialog.close(); return; }
+                status.textContent = 'Applied here. Other edits are still unsaved.';
                 render();
                 return;
             }
@@ -422,19 +792,24 @@
         }
 
         async function open(event) {
-            returnFocus = event.currentTarget.id === 'btn-warning-options'
+            const fromHiddenWarning = event.currentTarget.id === 'btn-warning-hidden';
+            returnFocus = fromHiddenWarning || event.currentTarget.id === 'btn-warning-options'
                 ? event.currentTarget : document.getElementById('btn-grid-options');
             const id = ++generation;
             hooks.onOpen();
             context = hooks.browserContext();
             local = { ...context.preferences };
-            libraryId = context.source.id;
+            libraryId = hiddenLibraryId = context.source.id;
+            hiddenPanels = new Map();
+            hiddenSnapshot = null;
+            hiddenEditorEnabled = hiddenLoading = false;
+            hiddenLoadError = '';
             remote = null;
             edits = {};
             busy = deployment = false;
             byId('scope').hidden = reload.hidden = true;
             status.textContent = '';
-            section = 'Libraries';
+            section = fromHiddenWarning ? hiddenSection : 'Libraries';
             render();
             content.scrollTop = 0;
             dialog.showModal();
@@ -445,11 +820,12 @@
                 if (!dialog.open || generation !== id || !data?.revision || !data.saved?.sources || !data.managed) return;
                 api.normalizeConfig(data.runtime, location.href);
                 remote = data;
+                hiddenEditorEnabled = capabilities.hiddenFiles === true;
                 byId('scope').hidden = false;
             } catch { /* Static and older hosts offer browser settings only. */ }
         }
 
-        for (const name of Object.keys(sections)) {
+        for (const name of [...Object.keys(sections), ...(hooks.hiddenLibrary ? [hiddenSection] : [])]) {
             const button = element('button', name);
             button.onclick = () => navigate(name, deployment);
             rail.append(button);
@@ -476,6 +852,14 @@
         };
         document.getElementById('btn-edit-config').onclick = open;
         document.getElementById('btn-warning-options').onclick = open;
+        const hiddenWarning = document.getElementById('btn-warning-hidden');
+        if (hiddenWarning) hiddenWarning.onclick = open;
+        return {
+            browserHiddenChanged(sourceId) {
+                if (dialog.open && !busy && section === hiddenSection && !deployment &&
+                    (hiddenLibraryId || hooks.libraries()[0].id) === sourceId) render();
+            }
+        };
     }
 
     window.FolderFrameOptions = { init, preview, setChange };

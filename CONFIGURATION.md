@@ -175,6 +175,65 @@ duration overrides, uses the deployment range and retains unrelated browser
 preferences. If storage is unavailable, it clears the overrides for the session
 and retries the saved-value cleanup on later preference changes.
 
+### Hidden Items
+
+Set `"allowHide": true` on a source to enable manual hiding. The viewer's
+options menu includes **Hide from gallery**, and album cards have **Hide
+folder** in their overflow menu. A newly added exclusion can be undone from
+the confirmation message while the hidden list remains unchanged. Folder
+exclusions cover new descendants as well as existing ones. The library root cannot be
+hidden.
+
+**Gallery Options → Hidden Items** lists manual exclusions by library. Filter
+the view to All, Files, or Folders. Use Actions to copy names or relative paths,
+paste a list for review, or restore selected or all entries. Use one item per
+line and append `/` to folder paths. Windows-style relative paths are accepted.
+Bare filenames are matched against listings already available in the browser.
+When a filename has multiple matches, select its intended folder before saving.
+Unresolved and invalid entries are reported. Review and save the draft to apply it.
+In TV mode, Hidden Items is read-only and existing exclusions still apply.
+
+Browser exclusions are stored separately from other preferences and are scoped
+to the site's library ID and URL. Restoring ordinary preferences preserves the
+hidden list. When browser preferences are disabled or storage is unavailable,
+edits can be applied for the session. A rejected write preserves the previous
+saved list and offers a separate session-only action. Other tabs pick up saved
+browser exclusions when they change or on Refresh, preserving unsaved drafts.
+
+A static host can supply a read-only `folderframe.hidden.json` next to
+`folderframe.config.json`. Docker and Unraid keep the same file in appdata:
+
+```json
+{
+  "version": 1,
+  "sources": {
+    "photos": {
+      "files": ["Vacation/IMG_1234.JPG"],
+      "folders": ["Screenshots", "Vacation/Outtakes"]
+    }
+  }
+}
+```
+
+Use the source ID and literal relative paths with exact case. The JSON folder
+array uses paths without trailing slashes. A missing file is an empty shared
+list. If a list is invalid, correct it before editing. Copy or back up the JSON
+to restore shared exclusions, and use Copy entire list for browser backups.
+Folder unhide preserves nested folder and file exclusions. Missing or
+temporarily unavailable originals keep their entries, while a rename or move
+creates a different path that can be hidden separately.
+
+Shared and browser lists are additive. An entry hidden by deployment remains
+hidden after removing its browser exclusion. Shared editing is optional and
+requires writable appdata and the deployment editor. Changes reach other
+devices on Refresh or reload. Existing exclusions apply after editing is
+disabled. Automatic duration and Live Photo filters remain separate. Hiding a
+still does not reveal its automatically hidden Live Photo companion.
+`folderframe.ignore` and `.frameignore` still exclude entire subtrees independently.
+
+Hiding controls gallery visibility. Direct URLs to originals remain accessible,
+and client-readable exclusion data can reveal hidden file and folder names.
+
 ### Optional generated thumbnails
 
 For a large library, configure a parallel preview directory:

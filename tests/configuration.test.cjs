@@ -5042,8 +5042,8 @@ test('legacy video tiles retain browser previews and detached posters cannot sta
 });
 
 async function boot({ search = '', config = shipped, configFailure = false, storageBlocked = false,
-    storageWriteBlocked = false, empty = false, initialStorage = new Map(), fetchHandler = null, mobile = false, trackIntervals = false, aboutApi = null,
-    mediaEntries = ['photo.jpg'], videoPlay = null, historyState = null, optionsApi = null } = {}) {
+    storageWriteBlocked = false, empty = false, initialStorage = new Map(), fetchHandler = null, hiddenDocument = null, mobile = false, trackIntervals = false, aboutApi = null,
+    mediaEntries = ['photo.jpg'], videoPlay = null, historyState = null, optionsApi = null, duringStartup = null } = {}) {
     class Element {
         constructor() { this.style = {}; this.children = []; this.listeners = {}; this.dataset = {}; this.hidden = false; this._innerHTML = ''; this.classList = { add() {}, remove() {}, toggle() {} }; }
         addEventListener(name, fn) { this.listeners[name] = fn; }
@@ -5108,6 +5108,8 @@ async function boot({ search = '', config = shipped, configFailure = false, stor
         pause() {}
         play() { return Promise.resolve(); }
         focus() { this.focused = true; }
+        showModal() { this.open = true; }
+        close() { this.open = false; this.onclose?.(); }
     }
     const elements = new Map();
     const get = id => { if (!elements.has(id)) elements.set(id, new Element()); return elements.get(id); };
@@ -5130,7 +5132,7 @@ async function boot({ search = '', config = shipped, configFailure = false, stor
     const documentElement = new Element();
     documentElement.style.setProperty = (name, value) => { documentElement.style[name] = value; };
     const context = vm.createContext({
-        URL, URLSearchParams, AbortController, Blob,
+        URL, URLSearchParams, AbortController, Blob, TextEncoder,
         ClipboardItem: class { constructor(items) { this.items = items; } },
         navigator: { clipboard: { writeText: async () => {}, write: async () => {} } },
         console: { warn(...items) { warnings.push(items.map(String).join(' ')); }, info() {}, log() {}, error() {} },
@@ -5147,6 +5149,14 @@ async function boot({ search = '', config = shipped, configFailure = false, stor
         localStorage: { removeItem(key) { saved.delete(key); }, getItem(key) { if (storageBlocked) throw new Error('Blocked'); return saved.get(key) || null; },
             setItem(key, value) { if (storageBlocked || storageWriteBlocked) throw new Error('Blocked'); saved.set(key, value); } },
         fetch: async (url, options = {}) => {
+            if (url === './folderframe.hidden.json') {
+                if (!hiddenDocument) return { ok: false, status: 404 };
+                const json = async () => typeof hiddenDocument === 'function' ? hiddenDocument(options) : hiddenDocument;
+                return { ok: true, json, text: async () => {
+                    const data = await json();
+                    return typeof data === 'string' ? data : JSON.stringify(data);
+                } };
+            }
             requests.push(url);
             if (url === './folderframe.config.json') return { ok: !configFailure, status: configFailure ? 404 : 200, json: async () => config };
             if (fetchHandler) return fetchHandler(String(url), options);
@@ -5161,7 +5171,9 @@ async function boot({ search = '', config = shipped, configFailure = false, stor
     vm.runInContext(fs.readFileSync(path.join(__dirname, '../resilience.js'), 'utf8'), context);
     context.window.FolderFrameResilience = context.FolderFrameResilience;
     vm.runInContext(fs.readFileSync(path.join(__dirname, '../app.js'), 'utf8'), context);
-    await listeners.DOMContentLoaded();
+    const startup = listeners.DOMContentLoaded();
+    if (duringStartup) await duringStartup({ context, get, listeners, requests });
+    await startup;
     const state = () => JSON.parse(vm.runInContext('JSON.stringify({ currentFolder, galleryViewMode, imageMode, slideshowInterval, slideshowPlaying, isGridViewActive, mediaFiles, activeSource, rememberPreferences })', context));
     return { context, get, state, requests, saved, sourceLabels, warnings, historyCalls,
         windowListeners: listeners, documentListeners, intervals, get animationFrames() { return animationFrames; } };
@@ -5888,6 +5900,7 @@ async function openOptionsFixture(config, options = {}) {
             this.tag = tag; this.children = []; this.attributes = {}; this.value = ''; this.hidden = false;
         }
         append(...children) { this.children.push(...children); }
+        prepend(...children) { this.children.unshift(...children); }
         replaceChildren(...children) { this.children = children; }
         add(option) { this.append(option); }
         setAttribute(name, value) { this.attributes[name] = String(value); }
@@ -5933,11 +5946,12 @@ async function openOptionsFixture(config, options = {}) {
     let revision = 0;
     const remote = () => ({ revision: String(revision), runtime, saved: runtime, managed: {} });
     const context = vm.createContext({
-        window: { FolderFrameSettings: api }, location: { href: base },
+        window: { FolderFrameSettings: api, confirm: () => true }, location: { href: base },
         document: { getElementById: get, createElement: tag => new Element(tag) },
         Option: class extends Element { constructor(text, value) { super('option'); this.textContent = text; this.value = value; } },
         AbortController, setTimeout, clearTimeout,
         fetch: async (url, request) => {
+            if (url.endsWith('/hidden-files')) return app.context.fetch(url, request);
             if (request.method === 'POST') {
                 for (const [group, changes] of Object.entries(JSON.parse(request.body).changes)) {
                     const target = group.startsWith('sources.') ? runtime.sources.find(source => 'sources.' + source.id === group)
@@ -5949,12 +5963,13 @@ async function openOptionsFixture(config, options = {}) {
                 }
                 revision++;
             }
-            const value = url.endsWith('capabilities') ? { configEditor: true } : remote();
+            const value = url.endsWith('capabilities') ? { configEditor: true, hiddenFiles: true } : remote();
             return { ok: true, json: async () => JSON.parse(JSON.stringify(value)) };
         }
     });
     vm.runInContext(fs.readFileSync(path.join(__dirname, '../options.js'), 'utf8'), context);
-    context.window.FolderFrameOptions.init(hooks);
+    app.context.testOptions = context.window.FolderFrameOptions.init(hooks);
+    vm.runInContext("if (typeof hiddenOptions !== 'undefined') hiddenOptions = testOptions", app.context);
     const open = () => get('btn-edit-config').onclick({ currentTarget: get('btn-edit-config') });
     const field = (group, key) => get('option-' + group + '-' + key);
     const edit = (group, key, value) => {
@@ -5973,6 +5988,415 @@ async function openOptionsFixture(config, options = {}) {
     };
     return { app, open, byId, field, edit, navigate, focused: () => focused };
 }
+
+
+test('hidden item paths preserve literal names, separate path types and preview ambiguous imports', () => {
+    const document = { version: 1, sources: { photos: {
+        files: ['Vacation/100% #é.JPG', 'Vacation/100% #é.JPG', 'A/%252e.jpg'],
+        folders: ['Vacation/Outtakes', 'Screenshots']
+    } } };
+    const paths = api.hiddenDocument(document).get('photos');
+    assert.deepEqual(api.hiddenItemLists(paths), {
+        files: ['Vacation/100% #é.JPG', 'A/%252e.jpg'], folders: ['Vacation/Outtakes', 'Screenshots']
+    });
+    assert.equal(api.hiddenFileUrl({ url: 'https://example.test/photos/' }, 'Vacation/100% #é.JPG'),
+        'https://example.test/photos/Vacation/100%25%20%23%C3%A9.JPG');
+    const known = new Set(['Vacation/IMG.jpg', 'Family/IMG.jpg', 'One/DSC.jpg']);
+    const review = api.reviewHiddenPaste(' Vacation / odd %.jpg\r\nScreenshots/\r\nVacation\\Outtakes\\\nIMG.jpg\nDSC.jpg\nnone.jpg\n../bad.jpg\nC:\\bad.jpg\n/\nDSC.jpg\n', known);
+    assert.deepEqual([...review.paths], [' Vacation / odd %.jpg', 'Screenshots/', 'Vacation/Outtakes/', 'One/DSC.jpg']);
+    assert.deepEqual(review.ambiguous, [{ name: 'IMG.jpg', paths: ['Vacation/IMG.jpg', 'Family/IMG.jpg'] }]);
+    assert.deepEqual(review.unresolved, ['none.jpg']);
+    assert.deepEqual(review.invalid, ['../bad.jpg', 'C:\\bad.jpg', '/']);
+    for (const path of ['/', '../bad', 'A//B.jpg', '/A.jpg', 'A/./B.jpg', 'C:/absolute.jpg', 'A/\ud800.jpg']) {
+        assert.throws(() => api.hiddenItemPath(path));
+    }
+    assert.throws(() => api.hiddenDocument({ version: 2, sources: {} }));
+    assert.throws(() => api.hiddenDocument({ version: 1, sources: { a: ['old'] } }));
+    assert.equal(normalize({ sources: [{ id: 'p', label: 'P', path: 'photos/' }] }).sources[0].allowHide, false);
+});
+
+function typedHidden(files = [], folders = []) {
+    return { version: 1, sources: { photos: { files, folders } } };
+}
+
+function hiddenAlbumFixture() {
+    const folders = ['Vacation', 'Vacation 2025'];
+    const root = { path: '', files: [{ path: 'root.jpg' }], folders };
+    const records = {
+        Vacation: { Vacation: { path: 'Vacation', files: [{ path: 'Vacation/Duplicate.jpg' }], folders: ['Outtakes'] },
+            'Vacation/Outtakes': { path: 'Vacation/Outtakes', files: [{ path: 'Vacation/Outtakes/new.mp4', duration: 30 }], folders: [] } },
+        'Vacation 2025': { 'Vacation 2025': {
+            path: 'Vacation 2025', files: [{ path: 'Vacation 2025/Duplicate.jpg' }, { path: 'Vacation 2025/100% #é.JPG' }], folders: []
+        } }
+    };
+    const index = { version: 1, root, chunks: { Vacation: { file: 'vacation.json' }, 'Vacation 2025': { file: 'sibling.json' } } };
+    let failVacation = false;
+    return {
+        fail(value) { failVacation = value; },
+        fetchHandler: async url => {
+            const pathname = new URL(url).pathname;
+            if (pathname.endsWith('/vacation.json') && failVacation) return { ok: false, status: 503 };
+            const folder = pathname.endsWith('/vacation.json') ? 'Vacation' : 'Vacation 2025';
+            return { ok: true, json: async () => pathname.endsWith('/library.json') ? index
+                : { version: 1, root: folder, directories: records[folder] } };
+        }
+    };
+}
+
+test('shared folder exclusions prune recursive manifest discovery and direct hidden album URLs', async () => {
+    const { fetchHandler } = hiddenAlbumFixture();
+    const config = normalizeConfigCopy({ manifestPath: 'library.json', discoveryMode: 'manifest', allowHide: false });
+    const hiddenDocument = typedHidden(['Vacation 2025/100% #é.JPG'], ['Vacation']);
+    const app = await boot({ config, search: '?view=all', fetchHandler, hiddenDocument });
+    const names = Array.from(app.state().mediaFiles, url => decodeURIComponent(url.split('/photos/')[1]));
+    assert.deepEqual(names, ['Vacation 2025/Duplicate.jpg', 'root.jpg']);
+    assert.equal(app.requests.some(url => url.endsWith('/vacation.json')), false);
+    const direct = await boot({ config, search: '?album=Vacation/Outtakes', fetchHandler, hiddenDocument });
+    assert.equal(direct.state().mediaFiles.length, 0);
+    assert.equal(direct.get('warning-title').textContent, 'Folder Is Hidden');
+    assert.equal(direct.get('btn-warning-hidden').hidden, true, 'editing can be disabled without revealing content');
+    assert.equal(direct.requests.some(url => url.endsWith('/vacation.json')), false);
+});
+
+test('replacement startup scans wait for the shared exclusions before opening any manifest listings', async () => {
+    const { fetchHandler } = hiddenAlbumFixture();
+    const config = normalizeConfigCopy({ manifestPath: 'library.json', discoveryMode: 'manifest' });
+    let publish, startRead, reads = 0;
+    const loading = new Promise(resolve => { startRead = resolve; });
+    const held = new Promise(resolve => { publish = resolve; });
+    const app = await boot({ config, fetchHandler, hiddenDocument: () => { reads++; startRead(); return held; },
+        duringStartup: async ({ get, requests }) => {
+            await loading;
+            const replacement = get('btn-view-mode').listeners.click();
+            await new Promise(setImmediate);
+            const premature = requests.some(url => url.endsWith('/library.json') || url.endsWith('/vacation.json'));
+            publish(typedHidden(['root.jpg'], ['Vacation']));
+            await replacement;
+            assert.equal(premature, false);
+        }
+    });
+    assert.equal(reads, 1);
+    assert.equal(app.state().galleryViewMode, 'all');
+    assert.equal(app.state().mediaFiles.length, 2);
+    assert.ok(app.state().mediaFiles.every(url => url.includes('/Vacation%202025/')));
+    assert.equal(app.requests.some(url => url.endsWith('/vacation.json')), false);
+});
+
+test('shared Hide offers Undo only for a new exclusion and uses the acknowledged revision', async () => {
+    const config = normalizeConfigCopy({ allowHide: true });
+    const names = new Set();
+    const posts = [];
+    let revision = 0;
+    const snapshot = () => ({ ...typedHidden([...names]), revision: String(revision) });
+    const app = await boot({ config, mediaEntries: ['A.jpg', 'B.jpg'], search: '?autoplay=1',
+        fetchHandler: async (url, request) => {
+            if (url.endsWith('/capabilities')) return { ok: true, json: async () => ({ hiddenFiles: true }) };
+            if (!url.endsWith('/hidden-files')) return { ok: true, text: async () => '' };
+            if (!request.body) return { ok: true, json: async () => snapshot() };
+            const payload = JSON.parse(request.body);
+            posts.push(payload);
+            if (payload.revision !== String(revision)) {
+                return { ok: false, status: 409, json: async () => ({ error: 'Hidden files changed elsewhere.' }) };
+            }
+            const { add, remove } = payload.changes.photos;
+            const created = add.filter(path => !names.has(path));
+            for (const path of created) names.add(path);
+            if (created.length || remove.some(path => names.delete(path))) revision++;
+            return { ok: true, json: async () => ({ ...snapshot(), added: { photos: created } }) };
+        }
+    });
+    const openShared = async () => {
+        app.get('btn-hide-media').listeners.click();
+        await new Promise(setImmediate);
+        assert.equal(app.get('hide-scope').hidden, false);
+        app.get('hide-scope-all').checked = true;
+    };
+    await openShared();
+    names.add('A.jpg'); revision++;
+    await app.get('btn-hide-confirm').onclick();
+    assert.equal(app.get('btn-hidden-undo').hidden, true);
+    assert.deepEqual([...names], ['A.jpg']);
+
+    await openShared();
+    await app.get('btn-hide-confirm').onclick();
+    assert.equal(app.get('btn-hidden-undo').hidden, false);
+    const acknowledged = String(revision);
+    // Another device restores and hides B while the same text list remains in effect.
+    revision += 2;
+    await app.get('btn-hidden-undo').onclick();
+    assert.equal(posts.at(-1).revision, acknowledged);
+    assert.match(app.get('hidden-feedback-text').textContent, /changed elsewhere/);
+    assert.deepEqual([...names], ['A.jpg', 'B.jpg']);
+});
+
+function browserHiddenRecord(files = [], folders = []) {
+    return JSON.stringify({ version: 1, files, folders });
+}
+
+test('Refresh and storage events reconcile browser exclusions without adopting other storage scopes', async () => {
+    const config = normalizeConfigCopy({ allowHide: true });
+    const mediaEntries = ['A.jpg', 'B.jpg', 'C.jpg'];
+    const app = await boot({ config, mediaEntries });
+    const key = vm.runInContext('hiddenStorage(activeSource).key', app.context);
+    const names = () => app.state().mediaFiles.map(file => file.split('/').pop());
+    const event = key => app.windowListeners.storage({ key, storageArea: app.context.localStorage });
+    app.saved.set(key, browserHiddenRecord(['A.jpg']));
+    await app.get('btn-refresh-grid').listeners.click();
+    assert.deepEqual(names(), ['B.jpg', 'C.jpg']);
+    app.saved.set(key, browserHiddenRecord(['B.jpg']));
+    await event('folderframe.hidden:unrelated');
+    assert.deepEqual(names(), ['B.jpg', 'C.jpg']);
+    await event(key);
+    assert.deepEqual(names(), ['A.jpg', 'C.jpg']);
+
+    await vm.runInContext("saveBrowserHidden(activeSource, {add:['C.jpg'],remove:[]}, true)", app.context);
+    app.saved.set(key, browserHiddenRecord(['A.jpg']));
+    await event(key);
+    assert.deepEqual(names(), ['B.jpg'], 'session edits layer over updated persisted exclusions');
+    assert.equal(app.saved.get(key), browserHiddenRecord(['A.jpg']));
+    const session = await boot({ config, mediaEntries, search: '?remember=0', initialStorage: app.saved });
+    await session.get('btn-refresh-grid').listeners.click();
+    assert.equal(session.state().mediaFiles.length, 3);
+    assert.equal(session.saved.get(key), app.saved.get(key));
+});
+
+for (const deliverEvents of [true, false]) {
+    test(`browser Undo preserves a newer hide ${deliverEvents ? 'after storage events' : 'before storage events arrive'}`, async () => {
+        const config = normalizeConfigCopy({ allowHide: true });
+        const mediaEntries = ['A.jpg', 'B.jpg'];
+        const first = await boot({ config, mediaEntries, search: '?autoplay=1' });
+        first.get('btn-hide-media').listeners.click();
+        await first.get('btn-hide-confirm').onclick();
+        assert.equal(first.get('btn-hidden-undo').hidden, false);
+        const key = vm.runInContext('hiddenStorage(activeSource).key', first.context);
+        const original = first.saved.get(key);
+        const second = await boot({ config, mediaEntries, initialStorage: first.saved });
+        const syncStorage = async () => {
+            first.saved.set(key, second.saved.get(key));
+            if (deliverEvents) await first.windowListeners.storage({ key, storageArea: first.context.localStorage });
+        };
+        await vm.runInContext("saveBrowserHidden(activeSource, {add:[],remove:['A.jpg']})", second.context);
+        await syncStorage();
+        await vm.runInContext("saveBrowserHidden(activeSource, {add:['A.jpg'],remove:[]})", second.context);
+        await syncStorage();
+        const newer = second.saved.get(key);
+
+        await first.get('btn-hidden-undo').onclick();
+        assert.equal(first.saved.get(key), newer, 'Undo leaves the newer saved exclusion intact');
+        assert.match(first.get('hidden-feedback-text').textContent, /changed.+cannot be undone/i);
+        assert.notEqual(newer, original, 'identical lists from separate writes have distinct revisions');
+        const reloaded = await boot({ config, mediaEntries, initialStorage: first.saved });
+        assert.deepEqual(reloaded.state().mediaFiles.map(url => url.split('/').pop()), ['B.jpg']);
+    });
+}
+
+test('browser Undo can still restore a newly hidden item in session-only mode', async () => {
+    const app = await boot({ config: normalizeConfigCopy({ allowHide: true }),
+        search: '?remember=0&autoplay=1', mediaEntries: ['A.jpg', 'B.jpg'] });
+    app.get('btn-hide-media').listeners.click();
+    await app.get('btn-hide-confirm').onclick();
+    assert.deepEqual(app.state().mediaFiles.map(url => url.split('/').pop()), ['B.jpg']);
+    await app.get('btn-hidden-undo').onclick();
+    assert.deepEqual(app.state().mediaFiles.map(url => url.split('/').pop()), ['A.jpg', 'B.jpg']);
+    assert.equal([...app.saved.keys()].some(key => key.startsWith('folderframe.hidden:')), false);
+});
+
+test('Hidden Items keeps browser drafts when storage changes in another tab', async () => {
+    const fixture = await openOptionsFixture(normalizeConfigCopy({ allowHide: true }), { mediaEntries: ['A.jpg', 'B.jpg'] });
+    const { app, byId } = fixture;
+    const key = vm.runInContext('hiddenStorage(activeSource).key', app.context);
+    app.saved.set(key, browserHiddenRecord(['A.jpg']));
+    await app.get('btn-refresh-grid').listeners.click();
+    await fixture.open();
+    fixture.navigate('Hidden Items');
+    const field = text => byId('fields').find(node => node.textContent === text && node.tag === 'button');
+    field('Unhide all').onclick();
+    assert.equal(byId('save').disabled, false);
+    app.saved.set(key, browserHiddenRecord(['A.jpg', 'B.jpg']));
+    await app.windowListeners.storage({ key, storageArea: app.context.localStorage });
+    assert.equal(byId('save').disabled, false);
+    await byId('save').onclick();
+    assert.deepEqual(JSON.parse(app.saved.get(key)).files, ['B.jpg']);
+    assert.equal(app.state().mediaFiles.length, 1);
+    assert.match(app.state().mediaFiles[0], /A\.jpg$/);
+});
+
+test('TV mode keeps both scopes of Hidden Items read-only while applying existing exclusions', async () => {
+    const config = normalizeConfigCopy({ allowHide: true });
+    let posts = 0;
+    const shared = { ...typedHidden(['A.jpg']), revision: 'one' };
+    const fixture = await openOptionsFixture(config, { search: '?tv=1&autoplay=0', mediaEntries: ['A.jpg', 'B.jpg'],
+        hiddenDocument: shared, fetchHandler: async (url, options) => {
+            if (options.method === 'POST') posts++;
+            return { ok: true, text: async () => '', json: async () => shared };
+        }
+    });
+    const { app, byId } = fixture;
+    assert.equal(vm.runInContext('tvModeEnabled', app.context), true);
+    assert.ok(!app.state().mediaFiles.some(file => file.endsWith('/A.jpg')));
+    await fixture.open();
+    fixture.navigate('Hidden Items');
+    const note = () => byId('fields').find(node => node.tag === 'p' && /read-only in this mode/.test(node.textContent));
+    assert.ok(note());
+    assert.equal(byId('save').disabled, true);
+    byId('deployment').onclick();
+    await new Promise(setImmediate);
+    assert.ok(note());
+    assert.equal(byId('save').disabled, true);
+    await assert.rejects(vm.runInContext("saveSharedHidden('one',{photos:{add:['B.jpg']}})", app.context), /read-only/);
+    await assert.rejects(vm.runInContext("saveBrowserHidden(activeSource,{add:['B.jpg'],remove:[]})", app.context), /read-only/);
+    assert.equal(posts, 0);
+});
+
+test('missing optional hidden JSON served as HTML is quiet until a valid shared list was loaded', async () => {
+    const shell = '<!DOCTYPE html><html><title>FolderFrame</title></html>';
+    let shared = shell;
+    const app = await boot({ hiddenDocument: () => shared, mediaEntries: ['A.jpg', 'B.jpg'] });
+    assert.ok(!app.get('hidden-feedback-text').textContent);
+    await app.get('btn-refresh-grid').listeners.click();
+    assert.ok(!app.get('hidden-feedback-text').textContent);
+    shared = '{not-json}';
+    await app.get('btn-refresh-grid').listeners.click();
+    assert.match(app.get('hidden-feedback-text').textContent, /could not be read/);
+    shared = typedHidden(['A.jpg']);
+    await app.get('btn-refresh-grid').listeners.click();
+    shared = shell;
+    app.get('hidden-feedback-text').textContent = '';
+    await app.get('btn-refresh-grid').listeners.click();
+    assert.match(app.get('hidden-feedback-text').textContent, /could not be read/);
+    assert.equal(app.state().mediaFiles.length, 1);
+    assert.match(app.state().mediaFiles[0], /B\.jpg$/);
+});
+
+test('browser folder and file exclusions persist independently, survive preference restore and keep shared exclusions', async () => {
+    const { fetchHandler } = hiddenAlbumFixture();
+    const config = normalizeConfigCopy({ manifestPath: 'library.json', discoveryMode: 'manifest', allowHide: true });
+    config.sources.push({ id: 'archive', label: 'Archive', path: 'archive/', allowHide: true });
+    const shared = typedHidden(['Vacation 2025/Duplicate.jpg']);
+    const app = await boot({ config, search: '?view=all', fetchHandler, hiddenDocument: shared });
+    const change = async (add, remove = []) => {
+        app.context.hiddenTestEdits = { add, remove };
+        await vm.runInContext('saveBrowserHidden(activeSource, hiddenTestEdits)', app.context);
+    };
+    await change(['Vacation/', 'Vacation/Outtakes/', 'Vacation/Duplicate.jpg']);
+    let files = () => Array.from(app.state().mediaFiles, url => decodeURIComponent(url.split('/photos/')[1]));
+    assert.deepEqual(files(), ['Vacation 2025/100% #é.JPG', 'root.jpg']);
+    const [key] = [...app.saved.keys()].filter(key => key.startsWith('folderframe.hidden:'));
+    const { revision, ...saved } = JSON.parse(app.saved.get(key));
+    assert.ok(revision);
+    assert.deepEqual(saved, { version: 1, files: ['Vacation/Duplicate.jpg'], folders: ['Vacation', 'Vacation/Outtakes'] });
+    await change([], ['Vacation/']);
+    assert.deepEqual(files(), ['Vacation 2025/100% #é.JPG', 'root.jpg']);
+    await applyOptions(app, {});
+    assert.ok(app.saved.has(key));
+    const reloaded = await boot({ config, search: '?view=all', fetchHandler, hiddenDocument: shared, initialStorage: app.saved });
+    assert.deepEqual(Array.from(reloaded.state().mediaFiles, url => decodeURIComponent(url.split('/photos/')[1])),
+        ['Vacation 2025/100% #é.JPG', 'root.jpg']);
+    assert.equal(vm.runInContext('hiddenLibrary(galleryConfig.sources[1]).browser.size', reloaded.context), 0);
+    await change([], ['Vacation/Outtakes/']);
+    assert.ok(files().includes('Vacation/Outtakes/new.mp4'));
+    assert.ok(!files().includes('Vacation/Duplicate.jpg'));
+    assert.ok(!files().includes('Vacation 2025/Duplicate.jpg'));
+});
+
+test('hidden items never return through failed subtree recovery and retain raw files for unhide', async () => {
+    const fixture = hiddenAlbumFixture();
+    const config = normalizeConfigCopy({ manifestPath: 'library.json', discoveryMode: 'manifest', allowHide: true });
+    const app = await boot({ config, search: '?view=all', fetchHandler: fixture.fetchHandler });
+    await vm.runInContext("saveBrowserHidden(activeSource, {add:['Vacation/Duplicate.jpg'],remove:[]})", app.context);
+    fixture.fail(true);
+    await vm.runInContext('loadGallery({forceCacheClear:true})', app.context);
+    assert.equal(app.get('scan-failures').hidden, false);
+    assert.ok(app.state().mediaFiles.some(file => file.includes('/Outtakes/')));
+    assert.ok(!app.state().mediaFiles.some(file => file.includes('/Vacation/Duplicate.jpg')));
+    await vm.runInContext("saveBrowserHidden(activeSource, {add:[],remove:['Vacation/Duplicate.jpg']})", app.context);
+    assert.ok(app.state().mediaFiles.some(file => file.includes('/Vacation/Duplicate.jpg')));
+});
+
+test('hide viewer callbacks advance active slideshows, reconcile Shuffle, support Undo and stop at the last item', async () => {
+    const config = normalizeConfigCopy({ allowHide: true });
+    const app = await boot({ config, search: '?autoplay=1&shuffle=1', mediaEntries: ['A.jpg', 'B.mp4'] });
+    const [first] = app.state().mediaFiles;
+    app.get('btn-hide-media').listeners.click();
+    assert.equal(app.get('hide-item-name').textContent, 'A.jpg');
+    await app.get('btn-hide-confirm').onclick();
+    assert.equal(app.state().slideshowPlaying, true);
+    assert.equal(app.state().mediaFiles.length, 1);
+    assert.equal(app.state().mediaFiles[0].endsWith('/B.mp4'), true);
+    assert.equal(vm.runInContext('shuffleHistory.includes(' + JSON.stringify(first) + ')', app.context), false);
+    await app.get('btn-hidden-undo').onclick();
+    assert.equal(app.state().mediaFiles.length, 2);
+    app.get('btn-hide-media').listeners.click();
+    await app.get('btn-hide-confirm').onclick();
+    app.get('btn-hide-media').listeners.click();
+    await app.get('btn-hide-confirm').onclick();
+    assert.equal(app.state().mediaFiles.length, 0);
+    assert.equal(app.state().slideshowPlaying, false);
+    assert.equal(app.get('warning-message').textContent, 'All media in this folder is hidden.');
+});
+
+test('manual still hiding preserves companion pairing and respects both duration boundaries', async () => {
+    const config = normalizeConfigCopy({ manifestPath: 'library.json', discoveryMode: 'manifest', allowHide: true,
+        hideLivePhotoCompanions: true, minVideoDurationSeconds: 10, maxVideoDurationSeconds: 40 });
+    const index = { version: 1, root: { path: '', folders: [], files: [{ path: 'A.HEIC' }, { path: 'A.MOV', duration: 20 },
+        { path: 'short.mp4', duration: 5 }, { path: 'long.mp4', duration: 45 }, { path: 'valid.mp4', duration: 40 }] }, chunks: {} };
+    const app = await boot({ config, fetchHandler: async () => ({ ok: true, json: async () => index }) });
+    await vm.runInContext("saveBrowserHidden(activeSource, {add:['A.HEIC'],remove:[]})", app.context);
+    assert.deepEqual(Array.from(app.state().mediaFiles, url => url.split('/').pop()), ['valid.mp4']);
+    await vm.runInContext("saveBrowserHidden(activeSource, {add:[],remove:['A.HEIC']})", app.context);
+    await vm.runInContext("removeConfirmedMedia(mediaUrlFor('A.HEIC'))", app.context);
+    assert.deepEqual(Array.from(app.state().mediaFiles, url => url.split('/').pop()), ['A.MOV', 'valid.mp4']);
+});
+
+test('hidden browser writes fail without changing visibility and support explicit session-only recovery', async () => {
+    const config = normalizeConfigCopy({ allowHide: true });
+    const app = await boot({ config, storageWriteBlocked: true, mediaEntries: ['photo.jpg'] });
+    const attempt = "saveBrowserHidden(activeSource,{add:['photo.jpg'],remove:[]}";
+    await assert.rejects(vm.runInContext(attempt + ')', app.context), /for this session/);
+    assert.equal(app.state().mediaFiles.length, 1);
+    await vm.runInContext(attempt + ',true)', app.context);
+    assert.equal(app.state().mediaFiles.length, 0);
+    assert.equal([...app.saved.keys()].some(key => key.startsWith('folderframe.hidden:')), false);
+    const disabled = await boot({ config, search: '?remember=0', mediaEntries: ['photo.jpg'] });
+    await vm.runInContext(attempt + ')', disabled.context);
+    assert.equal(disabled.state().mediaFiles.length, 0);
+    assert.equal([...disabled.saved.keys()].some(key => key.startsWith('folderframe.hidden:')), false);
+});
+
+
+test('shared hidden refresh changes directory results and retains the last valid list after corruption', async () => {
+    let shared = typedHidden(['A.jpg']);
+    const app = await boot({ config: normalizeConfigCopy({ allowHide: true }), trackIntervals: true,
+        mediaEntries: ['A.jpg', 'B.mp4'], hiddenDocument: () => shared });
+    const names = () => Array.from(app.state().mediaFiles, file => file.split('/').pop());
+    assert.deepEqual(names(), ['B.mp4']);
+    shared = { version: 2, sources: {} };
+    await app.get('btn-refresh-grid').listeners.click();
+    assert.deepEqual(names(), ['B.mp4']);
+    assert.match(app.get('hidden-feedback-text').textContent, /could not be read/);
+    shared = typedHidden(['B.mp4']);
+    const load = app.context.loadGallery;
+    let pending;
+    app.context.loadGallery = options => { pending = load(options); return pending; };
+    [...app.intervals.values()][0].fn();
+    assert.ok(pending);
+    await pending;
+    app.context.loadGallery = load;
+    assert.deepEqual(names(), ['A.jpg']);
+    shared = typedHidden();
+    await app.get('btn-refresh-grid').listeners.click();
+    assert.deepEqual(names(), ['A.jpg', 'B.mp4']);
+});
+
+test('album covers and counts use the visible files and preserve remaining sibling folders', async () => {
+    const { fetchHandler } = hiddenAlbumFixture();
+    const config = normalizeConfigCopy({ manifestPath: 'library.json', discoveryMode: 'manifest', allowHide: true });
+    const app = await boot({ config, fetchHandler, hiddenDocument: typedHidden(['Vacation 2025/Duplicate.jpg'], ['Vacation']) });
+    const cover = await vm.runInContext("findAlbumCover('Vacation 2025',new AbortController().signal,{listingCache:new Map()})", app.context);
+    assert.match(decodeURIComponent(cover.file), /Vacation 2025\/100% #é\.JPG$/);
+    assert.equal(cover.directCount.files, 1);
+    assert.equal(app.requests.some(url => url.endsWith('/vacation.json')), false);
+});
 
 function durationRecoveryFixture(draft, value, restriction, limit) {
     const config = normalizeConfigCopy({});

@@ -230,7 +230,9 @@ manifest mode is intended for static hosts and ignores `scanCache`.
 
 Each source can also opt in to hiding matching Live Photo `.mov` companions or
 videos outside optional minimum and maximum lengths when manifest durations are
-known. See the [media filter settings](CONFIGURATION.md#optional-media-filters).
+known. Enable `allowHide` for manual file and folder exclusions, managed in
+[Hidden Items](CONFIGURATION.md#hidden-items). See the
+[media filter settings](CONFIGURATION.md#optional-media-filters) for automatic rules.
 
 Deployments that publicly serve the worker's JSON status can also set an
 optional per-source `workerStatusPath`, for example
