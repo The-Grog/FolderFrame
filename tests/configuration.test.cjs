@@ -4984,6 +4984,392 @@ test('slideshow skips errors after a bounded delay and Pause cancels the skip', 
     assert.equal(vm.runInContext('slideshowTimer', app.context), null);
 });
 
+async function backdropViewer(search, files, source = {}, fetchHandler = null) {
+    const config = normalizeConfigCopy(source);
+    let plays = 0;
+    const app = await boot({ search, config, mediaEntries: files, fetchHandler,
+        videoPlay() { plays++; return Promise.resolve(); } });
+    return { ...watchBackdrop(app), get plays() { return plays; } };
+}
+
+function watchBackdrop(app) {
+    const run = code => vm.runInContext(code, app.context);
+    const canvas = app.get('media-backdrop');
+    canvas.hidden = true;
+    const draws = [];
+    const context = { filter: 'none', save() {}, restore() {}, translate() {}, rotate() {}, fillRect() {},
+        drawImage(image) { draws.push({ image, width: canvas.width, height: canvas.height }); } };
+    canvas.getContext = () => context;
+    const timers = new Map();
+    let id = 20;
+    app.context.setTimeout = (fn, delay) => { timers.set(++id, { fn, delay }); return id; };
+    app.context.clearTimeout = id => timers.delete(id);
+    const scheduled = () => [...timers].filter(([, timer]) => timer.delay === run('BACKDROP_DELAY'));
+    const flush = () => {
+        for (const [id, { fn }] of scheduled()) { timers.delete(id); fn(); }
+    };
+    const created = [];
+    const createElement = app.context.document.createElement;
+    app.context.document.createElement = tag => {
+        const node = createElement(tag);
+        created.push(node);
+        return node;
+    };
+    const img = Object.assign(app.get('gallery-image'), { naturalWidth: 3000, naturalHeight: 6000 });
+    const video = Object.assign(app.get('gallery-video'), { videoWidth: 480, videoHeight: 640 });
+    const viewport = Object.assign(app.get('media-viewport'), { clientWidth: 1000, clientHeight: 800 });
+    const open = index => run('enterFullScreenViewer(' + index + ')');
+    return { app, run, canvas, draws, scheduled, flush, img, video, viewport, open,
+        posters: () => created.filter(node => node.fetchPriority === 'low') };
+}
+
+async function openProgressiveVideo(inspect, { search = '?view=all', directoryFallback = false } = {}) {
+    const config = normalizeConfigCopy({ discoveryMode: 'auto', manifestPath: 'library.json', thumbnailPath: 'thumbs/' });
+    const index = { version: 1, root: { path: '', folders: ['Album'],
+        files: [{ path: 'Z.mp4', thumbnailPath: 'art/clip.webp' }] }, chunks: { Album: { file: 'album.json' } } };
+    const album = { version: 1, root: 'Album', directories: {
+        Album: { path: 'Album', folders: [], files: [{ path: 'Album/A.jpg' }] }
+    } };
+    let startChild, finishChild, fixture, viewer, pauses = 0, plays = 0;
+    const childStarted = new Promise(resolve => { startChild = resolve; });
+    const childListing = new Promise(resolve => { finishChild = resolve; });
+    const app = await boot({ search, config, videoPlay() { plays++; return Promise.resolve(); },
+        fetchHandler: async url => {
+            const pathname = new URL(url).pathname;
+            if (pathname.endsWith('/library.json')) {
+                return directoryFallback ? { ok: false, status: 404 } : { ok: true, json: async () => index };
+            }
+            if (pathname.endsWith('/album.json') || pathname.endsWith('/photos/Album/')) {
+                startChild();
+                await childListing;
+                return directoryFallback ? { ok: true, text: async () => 'child listing' }
+                    : { ok: true, json: async () => album };
+            }
+            return { ok: true, text: async () => 'root listing' };
+        },
+        duringStartup: async ({ context, get }) => {
+            if (directoryFallback) {
+                context.DOMParser = class {
+                    parseFromString(html) {
+                        const links = html === 'root listing' ? ['Z.mp4', 'Album/'] : ['A.jpg'];
+                        return { querySelectorAll: () => links.map(href => ({ getAttribute: () => href })) };
+                    }
+                };
+            }
+            try {
+                await childStarted;
+                fixture = watchBackdrop({ context, get });
+                const tiles = get('thumbnail-grid').children.find(node => node.className === 'virtual-window');
+                assert.equal(tiles.children.length, 1);
+                assert.equal(tiles.children[0].attributes['aria-label'], 'Open Z.mp4');
+                await tiles.children[0].listeners.click();
+                viewer = fixture.run('viewerSession');
+                assert.ok(viewer);
+                assert.equal(fixture.run('runtimeDiscoveryMode'), 'pending');
+                fixture.video.pause = () => { pauses++; };
+                fixture.video.currentTime = 12;
+                fixture.video.onloadedmetadata();
+                inspect?.(fixture);
+            } finally {
+                finishChild();
+            }
+        }
+    });
+    return { ...fixture, app, viewer, pauses, plays };
+}
+
+test('initial All Pics completion preserves a video opened from the progressive grid', async () => {
+    const { app, run, viewer, video, pauses, plays } = await openProgressiveVideo();
+    assert.equal(app.state().isGridViewActive, false);
+    assert.equal(run('viewerSession'), viewer);
+    assert.equal(video.currentTime, 12);
+    assert.equal(pauses, 0);
+    assert.equal(plays, 1);
+    assert.deepEqual(app.state().mediaFiles.map(file => file.split('/').pop()), ['A.jpg', 'Z.mp4']);
+    assert.equal(app.get('media-index').textContent, '2 / 2', 'the completed list reindexes the same media');
+    app.get('nav-left').listeners.click();
+    assert.match(app.get('gallery-image').src, /\/Album\/A\.jpg$/);
+});
+
+test('a known manifest poster draws while a newly opened All Pics video is still scanning', async () => {
+    const { canvas, draws, posters } = await openProgressiveVideo(({ run, canvas, flush, posters }) => {
+        flush();
+        assert.equal(posters().length, 1, 'a known poster is requested before the descendant finishes');
+        assert.equal(posters()[0].src, 'https://example.test/frame/thumbs/art/clip.webp');
+        Object.assign(posters()[0], { naturalWidth: 300, naturalHeight: 400 }).onload();
+        assert.equal(canvas.hidden, false);
+        assert.equal(run('isScanning'), true);
+    }, { search: '?view=all&blurredBackground=all' });
+    assert.equal(canvas.hidden, false);
+    assert.equal(posters().length, 1);
+    assert.equal(draws.length, 1);
+});
+
+test('Automatic directory fallback uses the video poster before descendant listings finish', async () => {
+    const result = await openProgressiveVideo(({ run, canvas, flush, posters }) => {
+        flush();
+        assert.equal(posters().length, 1, 'the listed video can use its directory poster during discovery');
+        assert.equal(posters()[0].src, 'https://example.test/frame/thumbs/Z.mp4.webp');
+        Object.assign(posters()[0], { naturalWidth: 300, naturalHeight: 400 }).onload();
+        assert.equal(canvas.hidden, false);
+        assert.equal(run('isScanning'), true);
+    }, { search: '?view=all&blurredBackground=all', directoryFallback: true });
+    assert.equal(result.run('runtimeDiscoveryMode'), 'directory');
+    assert.equal(result.run('viewerSession'), result.viewer);
+    assert.equal(result.canvas.hidden, false);
+    assert.equal(result.posters().length, 1);
+    assert.equal(result.draws.length, 1);
+    assert.equal(result.plays, 1);
+});
+
+test('blurred backgrounds inherit, default off in TV mode, and validate browser and URL choices', () => {
+    const baseConfig = normalize({});
+    assert.equal(api.resolveSettings(baseConfig, '?tv=1').settings.blurredBackground, 'off');
+    assert.equal(api.resolveSettings(baseConfig, '?profile=embed&tv=1').settings.blurredBackground, 'off');
+    assert.equal(api.resolveSettings(normalize(shipped), '').settings.blurredBackground, 'off');
+    const config = normalize({ defaults: { blurredBackground: 'photos' }, index: { tvMode: true },
+        embed: { blurredBackground: 'all' } });
+    assert.equal(api.resolveSettings(config, '').settings.blurredBackground, 'photos');
+    assert.equal(api.resolveSettings(config, '?profile=embed').settings.blurredBackground, 'all');
+    assert.equal(api.resolveSettings(config, '?blurredBackground=off', () => '{"blurredBackground":"all"}').settings.blurredBackground, 'off');
+    assert.equal(api.resolveSettings(config, '?remember=0', () => '{"blurredBackground":"all"}').settings.blurredBackground, 'photos');
+    assert.equal(api.resolveSettings(config, '?remember=0', undefined, { blurredBackground: 'all' }).settings.blurredBackground, 'all');
+    const invalid = api.resolveSettings(config, '?blurredBackground=enabled');
+    assert.equal(invalid.settings.blurredBackground, 'photos');
+    assert.match(invalid.warnings.join(' '), /Ignored URL option.*blurredBackground/);
+    assert.throws(() => normalize({ index: { blurredBackground: true } }), /blurredBackground/);
+});
+
+test('photo backdrops reuse the decoded image, skip full-fit and covered views, and release on viewer exit', async () => {
+    const off = await backdropViewer('', ['A.jpg']);
+    off.open(0);
+    off.img.onload();
+    assert.equal(off.canvas.hidden, true);
+    assert.equal(off.scheduled().length, 0);
+
+    const fixture = await backdropViewer('?blurredBackground=photos', ['A.jpg']);
+    const { app, run, canvas, draws, img, viewport, flush } = fixture;
+    img.naturalWidth = 1000;
+    img.naturalHeight = 800;
+    fixture.open(0);
+    img.onload();
+    assert.equal(fixture.scheduled().length, 0);
+    viewport.clientWidth = 1600;
+    app.documentListeners.fullscreenchange();
+    flush();
+    assert.equal(canvas.hidden, false);
+    assert.deepEqual(draws, [{ image: img, width: 320, height: 256 }]);
+    assert.equal(fixture.posters().length, 0);
+    run('zoom = 2; applyTransform()');
+    assert.equal(canvas.hidden, true);
+    run('zoom = 1; applyTransform()');
+    assert.equal(canvas.hidden, false);
+    app.get('btn-image-mode').listeners.click();
+    assert.equal(canvas.hidden, true);
+    app.get('btn-image-mode').listeners.click();
+    assert.equal(canvas.hidden, false);
+    assert.equal(draws.length, 1, 'uncovering the existing backdrop should not repaint it');
+    app.get('btn-show-grid').listeners.click();
+    assert.equal(canvas.hidden, true);
+    assert.equal(canvas.width, 1);
+});
+
+test('a canvas without filter support still draws a small static backdrop', async () => {
+    const fixture = await backdropViewer('?blurredBackground=photos', ['A.jpg']);
+    delete fixture.canvas.getContext().filter;
+    fixture.open(0);
+    fixture.img.onload();
+    fixture.flush();
+    assert.deepEqual(fixture.draws.map(({ width, height }) => [width, height]), [[12, 24]]);
+    assert.equal(fixture.canvas.hidden, false);
+});
+
+test('converted HEIC backdrop uses the displayed resource without fetching or converting again', async () => {
+    const fixture = await backdropViewer('?blurredBackground=photos', ['A.heic']);
+    let downloads = 0, conversions = 0;
+    fixture.app.context.fetch = async () => {
+        downloads++;
+        return { ok: true, arrayBuffer: async () => bmff('heic', ['mif1']) };
+    };
+    fixture.app.context.HeicTo = async () => { conversions++; return new Blob(['jpeg']); };
+    fixture.open(0);
+    await fixture.img.onerror();
+    for (let i = 0; i < 20 && !fixture.img.src.startsWith('blob:'); i++) await Promise.resolve();
+    assert.match(fixture.img.src, /^blob:/);
+    fixture.img.onload();
+    fixture.flush();
+    assert.equal(fixture.draws[0].image, fixture.img);
+    assert.equal(downloads, 1);
+    assert.equal(conversions, 1);
+    assert.equal(fixture.posters().length, 0);
+});
+
+test('video backdrops load one manifest poster only in All mode and reject stale or failed loads', async () => {
+    const files = ['A.mp4', 'B.mp4', 'C.jpg'];
+    const config = { thumbnailPath: 'thumbs/' };
+    const photoOnly = await backdropViewer('?blurredBackground=photos', files, config);
+    photoOnly.open(0);
+    photoOnly.video.onloadedmetadata();
+    assert.equal(photoOnly.scheduled().length, 0);
+
+    const { app, run, canvas, draws, flush, posters, video, img, open } = await backdropViewer('?blurredBackground=all', files, config);
+    const poster = 'https://example.test/frame/thumbs/explicit.webp';
+    run(`runtimeDiscoveryMode = 'manifest'; persistentThumbnailUrls.set(mediaFiles[0], '${poster}')`);
+    open(0);
+    video.onloadedmetadata();
+    flush();
+    assert.equal(posters().length, 1);
+    assert.equal(posters()[0].src, poster);
+    const staleLoad = posters()[0].onload;
+    app.get('nav-right').listeners.click();
+    video.onloadedmetadata();
+    flush();
+    assert.equal(posters().length, 1, 'the second video has no published poster');
+    staleLoad();
+    assert.equal(canvas.hidden, true);
+    assert.equal(draws.length, 0);
+    app.get('nav-right').listeners.click();
+    img.onload();
+    flush();
+    assert.equal(canvas.hidden, false);
+    assert.equal(draws[0].image, img);
+    staleLoad();
+    assert.equal(draws.length, 1);
+    open(0);
+    video.onloadedmetadata();
+    flush();
+    posters()[1].onerror();
+    app.documentListeners.fullscreenchange();
+    flush();
+    assert.equal(posters().length, 2, 'a broken poster is not retried on resize');
+    assert.equal(canvas.hidden, true);
+    assert.equal(run('mediaFailed'), false);
+    assert.match(video.src, /A\.mp4$/);
+});
+
+test('changing the backdrop preference through Options preserves playback and persists only when enabled', async () => {
+    const config = normalizeConfigCopy({});
+    const fixture = await openOptionsFixture(config, { search: '?autoplay=1' });
+    const { app, byId } = fixture;
+    await fixture.open();
+    fixture.navigate('Slideshow');
+    const select = fixture.field('browser', 'blurredBackground');
+    assert.deepEqual(select.children.map(option => option.textContent), ['Default · Off', 'Off', 'Photos only', 'Photos and videos']);
+    assert.match(byId('fields').find(node => node.id === 'blurred-background-help').textContent, /May affect performance/);
+    const before = vm.runInContext('setShuffleEnabled(true); viewerSession', app.context);
+    const frames = app.animationFrames;
+    fixture.edit('browser', 'blurredBackground', 'photos');
+    await byId('save').onclick();
+    assert.equal(vm.runInContext('blurredBackground', app.context), 'photos');
+    assert.equal(vm.runInContext('viewerSession', app.context), before);
+    assert.equal(vm.runInContext('shuffleEnabled', app.context), true);
+    assert.equal(app.state().slideshowPlaying, true);
+    assert.equal(app.animationFrames, frames);
+    const key = vm.runInContext('preferenceKey', app.context);
+    const reloaded = await boot({ config, initialStorage: app.saved });
+    assert.equal(vm.runInContext('blurredBackground', reloaded.context), 'photos');
+    assert.equal(JSON.parse(app.saved.get(key)).blurredBackground, 'photos');
+    await fixture.open();
+    byId('restore').onclick();
+    await byId('save').onclick();
+    assert.equal(vm.runInContext('blurredBackground', app.context), 'off');
+
+    const session = await openOptionsFixture(config, { search: '?remember=0' });
+    await session.open();
+    session.navigate('Slideshow', true);
+    session.edit('browser', 'blurredBackground', 'all');
+    await session.byId('save').onclick();
+    assert.equal(vm.runInContext('blurredBackground', session.app.context), 'all');
+    assert.equal(session.app.saved.has(key), false);
+});
+
+test('cross-tab hides preserve a playing video backdrop during and after Automatic directory fallback', async () => {
+    let manifest = null;
+    const files = ['A.mp4', 'B.jpg'];
+    const config = { allowHide: true, discoveryMode: 'auto', manifestPath: 'library.json', thumbnailPath: 'thumbs/' };
+    const fixture = await backdropViewer('?blurredBackground=all', files, config, async url =>
+        new URL(url).pathname.endsWith('/library.json')
+            ? (manifest ? { ok: true, json: async () => manifest } : { ok: false, status: 404 })
+            : { ok: true, text: async () => '' });
+    const { app, run, canvas, open, video, flush, posters, draws } = fixture;
+    assert.equal(run('runtimeDiscoveryMode'), 'directory');
+    open(0);
+    video.onloadedmetadata();
+    flush();
+    assert.equal(posters()[0].src, 'https://example.test/frame/thumbs/A.mp4.webp');
+    Object.assign(posters()[0], { naturalWidth: 300, naturalHeight: 400 }).onload();
+    assert.equal(canvas.hidden, false);
+
+    const viewer = run('viewerSession');
+    const key = run('hiddenStorage(activeSource).key');
+    const hideInAnotherTab = files => {
+        app.saved.set(key, browserHiddenRecord(files));
+        return app.windowListeners.storage({ key, storageArea: app.context.localStorage });
+    };
+    await hideInAnotherTab(['B.jpg']);
+    assert.equal(run('runtimeDiscoveryMode'), 'directory');
+    assert.deepEqual(app.state().mediaFiles.map(url => url.split('/').pop()), ['A.mp4']);
+    assert.equal(canvas.hidden, false, 'a completed directory fallback keeps the backdrop without resizing');
+
+    const refresh = hideInAnotherTab([]);
+    assert.equal(run('runtimeDiscoveryMode'), 'pending');
+    app.documentListeners.fullscreenchange();
+    const hiddenDuringRefresh = canvas.hidden;
+    await refresh;
+    assert.equal(hiddenDuringRefresh, false, 'geometry updates can reuse the poster while discovery is pending');
+    assert.equal(canvas.hidden, false);
+    assert.equal(fixture.scheduled().length, 0);
+    assert.equal(posters().length, 1);
+    assert.equal(draws.length, 1);
+
+    // A successful manifest now explicitly has no video poster.
+    manifest = { version: 1, root: { path: '', folders: [], files: files.map(path => ({ path })) }, chunks: {} };
+    await hideInAnotherTab(['B.jpg']);
+    assert.equal(run('runtimeDiscoveryMode'), 'manifest');
+    assert.equal(canvas.hidden, true);
+    assert.equal(fixture.scheduled().length, 0);
+    assert.equal(run('viewerSession'), viewer);
+    assert.equal(fixture.plays, 1);
+});
+
+test('compatible playback keeps the same cached backdrop and never requests another poster', async () => {
+    const fixture = await backdropViewer('?blurredBackground=all', ['A.mp4'], { thumbnailPath: 'thumbs/' });
+    const { app, run, video, canvas, flush, open, posters } = fixture;
+    open(0);
+    video.onloadedmetadata();
+    flush();
+    Object.assign(posters()[0], { naturalWidth: 300, naturalHeight: 400 }).onload();
+    assert.equal(canvas.hidden, false);
+    run("videoFallbackUrl = async () => 'https://example.test/folderframe-api/transcode?clip=A'");
+    video.error = { code: 4 };
+    await video.onerror();
+    assert.match(video.src, /folderframe-api\/transcode/);
+    video.onloadedmetadata();
+    flush();
+    assert.equal(fixture.plays, 2);
+    assert.equal(posters().length, 1);
+    assert.equal(fixture.draws.length, 1);
+    assert.equal(canvas.hidden, false);
+    assert.equal(app.requests.some(url => url.includes('transcode')), false, 'the backdrop never contacts the video endpoint');
+});
+
+test('disabling the backdrop clears a painted video poster without restarting playback', async () => {
+    const fixture = await backdropViewer('', ['A.mp4'], { thumbnailPath: 'thumbs/' });
+    await applyOptions(fixture.app, { blurredBackground: 'all' });
+    fixture.open(0);
+    fixture.video.onloadedmetadata();
+    fixture.flush();
+    const poster = Object.assign(fixture.posters()[0], { naturalWidth: 300, naturalHeight: 400 });
+    poster.onload();
+    assert.equal(fixture.canvas.hidden, false);
+    assert.equal(fixture.draws[0].image, poster);
+    assert.equal(fixture.plays, 1);
+    await applyOptions(fixture.app, {});
+    assert.equal(fixture.canvas.hidden, true);
+    assert.equal(fixture.canvas.width, 1);
+    assert.equal(fixture.plays, 1);
+});
+
 test('video posters use image queue and fall back once while preserving badges and activation', async () => {
     const app = await boot();
     app.context.posterStarts = [];

@@ -5,12 +5,13 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
     <meta name="theme-color" content="#050505">
     <title>FolderFrame</title>
-<link rel="stylesheet" href="styles.css?v=20261214-options">
+<link rel="stylesheet" href="styles.css?v=20261230-blurred-background">
 <link rel="icon" type="image/png" href="docs/images/folderframe-icon.png?v=20260828-brand">
 </head>
 <body>
     <div id="gallery-wrapper">
         <div id="media-viewport">
+            <canvas id="media-backdrop" width="1" height="1" aria-hidden="true" hidden></canvas>
             <div id="media-container">
                 <img id="gallery-image" alt="Gallery Image" draggable="false" style="display:none;">
                 <video id="gallery-video" style="display:none;" playsinline></video>
@@ -340,9 +341,9 @@
 
     <p id="config-notice" role="status" hidden></p>
     <script src="resilience.js?v=20261210-original-verification"></script>
-<script src="settings.js?v=20261230-hidden-items"></script>
+<script src="settings.js?v=20261230-blurred-background"></script>
 <script src="about.js?v=20261122-about"></script>
-<script src="options.js?v=20261230-hidden-items"></script>
-<script src="app.js?v=20261230-hidden-items"></script>
+<script src="options.js?v=20261230-blurred-background"></script>
+<script src="app.js?v=20261230-blurred-background"></script>
 </body>
 </html>

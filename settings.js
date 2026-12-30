@@ -3,7 +3,7 @@
     'use strict';
     const DEFAULTS = Object.freeze({
         album: '', view: 'folders', sort: 'filename', folderSort: 'filename', sortDateSource: 'mtime', interval: 5, imageMode: 'fit',
-        shuffle: false, autoRefresh: true, refreshInterval: 120, tvMode: false,
+        blurredBackground: 'off', shuffle: false, autoRefresh: true, refreshInterval: 120, tvMode: false,
         autoplay: false, rememberPreferences: true, controls: true, showFilenames: true,
         showDownloadButton: true, showCopyButton: true, showButtonLabels: false,
         showExifPanel: true, showGps: true,
@@ -13,7 +13,8 @@
     const SORT_MODES = Object.freeze(['filename', 'filename-desc', 'oldest', 'newest']);
     const BOOLEAN_KEYS = ['shuffle', 'autoRefresh', 'tvMode', 'autoplay', 'rememberPreferences', 'controls', 'showFilenames',
         'showDownloadButton', 'showCopyButton', 'showButtonLabels', 'showExifPanel', 'showGps'];
-    const SAVED_KEYS = ['album', 'view', 'sort', 'folderSort', 'interval', 'imageMode', 'shuffle', 'autoRefresh', 'gridDensity',
+    const SAVED_KEYS = ['album', 'view', 'sort', 'folderSort', 'interval', 'imageMode', 'blurredBackground', 'shuffle',
+        'autoRefresh', 'gridDensity',
         'refreshInterval', 'showFilenames', 'showButtonLabels', 'showDownloadButton', 'showCopyButton',
         'showExifPanel', 'showGps', 'videoTranscodeFallback'];
     const DURATION_KEYS = ['minVideoDurationSeconds', 'maxVideoDurationSeconds'];
@@ -51,6 +52,8 @@
                 if (!['mtime', 'capture'].includes(item)) throw new Error('sortDateSource must be mtime or capture');
             } else if (key === 'imageMode') {
                 if (!['fit', 'original'].includes(item)) throw new Error('imageMode must be fit or original');
+            } else if (key === 'blurredBackground') {
+                if (!['off', 'photos', 'all'].includes(item)) throw new Error('blurredBackground must be off, photos, or all');
             } else if (key === 'videoTranscodeFallback') {
                 if (!['auto', 'off'].includes(item)) throw new Error('videoTranscodeFallback must be auto or off');
             } else if (key === 'gridDensity') {
@@ -190,7 +193,7 @@
 
     function urlSettings(params, sources, warnings) {
         const aliases = { source: 'source', album: 'album', view: 'view', sort: 'sort', folderSort: 'folderSort', sortDate: 'sortDateSource', interval: 'interval',
-            imageMode: 'imageMode', shuffle: 'shuffle', autorefresh: 'autoRefresh',
+            imageMode: 'imageMode', blurredBackground: 'blurredBackground', shuffle: 'shuffle', autorefresh: 'autoRefresh',
             tv: 'tvMode', autoplay: 'autoplay', remember: 'rememberPreferences', controls: 'controls', showFilenames: 'showFilenames',
             download: 'showDownloadButton', copy: 'showCopyButton', buttonLabels: 'showButtonLabels',
             exif: 'showExifPanel', gps: 'showGps', density: 'gridDensity',

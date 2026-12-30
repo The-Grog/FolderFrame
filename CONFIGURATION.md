@@ -397,6 +397,7 @@ Omitted settings retain the lower-priority value.
 | `showButtonLabels` | `false` | Boolean: show text beside viewer toolbar icons |
 | `interval` | `5` | Seconds: 3, 5, 10, 15, 30, 60, 300, 900, or 3600 |
 | `imageMode` | `"fit"` | `"fit"` or `"original"` |
+| `blurredBackground` | `"off"` | `"off"`, `"photos"`, or `"all"`. Fit-mode backdrops for photos and, in `"all"`, videos with generated posters. TV mode leaves this setting unchanged. |
 | `gridDensity` | `"comfortable"` | `"compact"`, `"comfortable"`, or `"spacious"` — grid thumbnail size |
 | `shuffle` | `false` | Boolean |
 | `autoRefresh` | `true` | Boolean: enable automatic rescanning |
@@ -541,6 +542,7 @@ or tv=1 URLs still apply on reload; use tv=0 to override them.
 | `gps=1` or `gps=0` | Show or hide Location; does not change extraction |
 | `interval=10` | Slideshow interval in seconds |
 | `imageMode=fit` or `imageMode=original` | Initial image sizing |
+| `blurredBackground=off`, `blurredBackground=photos`, or `blurredBackground=all` | Viewer backdrop mode. Video backdrops require generated posters. |
 | `density=compact`, `density=comfortable`, or `density=spacious` | Grid thumbnail size |
 | `shuffle=1` or `shuffle=0` | Enable or disable Shuffle |
 | `autorefresh=1` or `autorefresh=0` | Enable or disable rescanning |

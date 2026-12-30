@@ -31,6 +31,8 @@
             ['shuffle', 'Shuffle', onOff], ['autoplay', 'Autoplay', onOff],
             ['tvMode', 'TV mode', onOff, 'Turns on Shuffle, autoplay, Fit and Auto Refresh unless explicitly overridden.'],
             ['imageMode', 'Image sizing', [['fit', 'Fit'], ['original', 'Original']]],
+            ['blurredBackground', 'Blurred background', [['off', 'Off'], ['photos', 'Photos only'], ['all', 'Photos and videos']],
+                'Fills unused screen space with a blurred background. Videos use their generated poster when available. May affect performance on lower-powered devices.'],
             ['videoTranscodeFallback', 'Compatible playback', [['auto', 'Automatic'], ['off', 'Off']], 'Requires server support.']
         ],
         Controls: [
@@ -524,7 +526,7 @@
             input.disabled = Boolean(managed);
             const hint = element('small');
             hint.id = input.id + '-help';
-            input.setAttribute('aria-describedby', hint.id);
+            input.setAttribute('aria-describedby', hint.id + (key === 'blurredBackground' ? ' blurred-background-help' : ''));
             const reset = element('button', 'Use default', 'options-reset');
             reset.setAttribute('aria-label', 'Use default for ' + name + ' · ' + label);
             const refresh = () => {
@@ -675,7 +677,7 @@
                     caption.append(element('small', Object.hasOwn(context.overrides, 'album')
                         ? 'The album in this link takes priority for this session.'
                         : 'Apply opens this folder now. Leave blank for the root. Reload restores the starting album.'));
-                } else if (help) caption.append(element('small', help));
+                } else if (help && key !== 'blurredBackground') caption.append(element('small', help));
                 if (deployment && (!libraries || source.id === context.source.id)) {
                     if (Object.hasOwn(context.preferences, key)) caption.append(element('small', 'Overridden in this browser'));
                     if (Object.hasOwn(context.overrides, key)) caption.append(element('small', 'Overridden by URL'));
@@ -683,6 +685,11 @@
                 row.append(caption);
                 const groups = !deployment ? ['browser'] : libraries ? ['sources.' + source.id] : ['defaults', 'index', 'embed'];
                 for (const group of groups) field(row, group, definition, model, source);
+                if (key === 'blurredBackground') {
+                    const note = element('small', help, 'options-field-note');
+                    note.id = 'blurred-background-help';
+                    row.append(note);
+                }
                 matrix.append(row);
             }
             if (libraries && deployment) {
@@ -758,6 +765,7 @@
                 await checkManifest();
                 const saved = await request(endpoint, { revision: remote.revision, changes: edits });
                 api.normalizeConfig(saved.runtime, location.href);
+                const backdropOnly = Object.values(edits).every(group => Object.keys(group).every(key => key === 'blurredBackground'));
                 remote = saved;
                 edits = {};
                 // Rebase only explicit draft edits onto the new preference record.
@@ -771,7 +779,8 @@
                     else local[key] = value;
                 }
                 render();
-                status.textContent = 'Defaults saved. Reload for startup changes.' + (localDirty() ? ' Browser edits are unsaved.' : '');
+                status.textContent = (backdropOnly ? 'Defaults saved.' : 'Defaults saved. Reload for startup changes.') +
+                    (localDirty() ? ' Browser edits are unsaved.' : '');
                 reload.hidden = false;
             } catch (error) {
                 const messages = {

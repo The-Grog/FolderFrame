@@ -186,6 +186,7 @@ and starts the embed as a controls-free slideshow including subfolders:
     "sortDateSource": "mtime",
     "interval": 5,
     "imageMode": "fit",
+    "blurredBackground": "off",
     "shuffle": false,
     "autoRefresh": true,
     "tvMode": false,
@@ -261,6 +262,7 @@ Put settings in `defaults` for both profiles or in `index`/`embed` to override t
 | `sortDateSource` | `"mtime"` | `"mtime"`, or `"capture"` to prefer image capture dates with mtime fallback |
 | `interval` | `5` | Seconds: 3, 5, 10, 15, 30, 60, 300, 900, 3600 |
 | `imageMode` | `"fit"` | `"fit"` or `"original"` |
+| `blurredBackground` | `"off"` | `"off"`, `"photos"`, or `"all"` (photos and videos with generated posters) |
 | `gridDensity` | `"comfortable"` | `"compact"`, `"comfortable"`, or `"spacious"` — grid thumbnail size |
 | `shuffle` | `false` | Boolean |
 | `autoRefresh` | `true` | Boolean: enable automatic rescanning |
@@ -999,6 +1001,17 @@ The selected mode is remembered by the browser. Press Enter when focus is on the
 viewer background to switch between Fit Screen and Original Size. Enter and
 Space activate the focused button when you navigate the controls with Tab.
 
+To fill unused space in Fit Screen, choose **Gallery Options → Slideshow →
+Blurred background**. It defaults to **Off**, including in TV mode. **Photos
+only** uses the displayed photo. **Photos and videos** also uses available
+generated video posters. Videos without a usable poster keep the plain
+background. Original Size keeps the plain background as well.
+
+Enable it for this browser in Options, or set `"blurredBackground": "photos"`
+or `"all"` in configuration defaults, `index`, or `embed`. Use
+`?blurredBackground=off|photos|all` to override the setting for a link.
+Rendering a static backdrop can affect performance on lower-powered devices.
+
 ### Fullscreen
 
 Use the Full button (beside TV Mode), or press F
@@ -1121,6 +1134,10 @@ Supported options:
 
     imageMode=fit or imageMode=original
         Override the initial image sizing mode.
+
+    blurredBackground=off or blurredBackground=photos or blurredBackground=all
+        Fill unused viewer space in Fit mode. Off disables the backdrop, photos
+        enables it for photos, and all also uses available video posters.
 
     density=compact, density=comfortable, or density=spacious
         Override the grid thumbnail size.
@@ -1252,8 +1269,8 @@ Basic iframe:
     </style>
 
 The iframe URL accepts the same source, album, view, sort, interval, shuffle,
-autoplay, autorefresh, tv, imageMode, density, controls, showFilenames, download, copy,
-buttonLabels, and remember options. Use
+autoplay, autorefresh, tv, imageMode, blurredBackground, density, controls,
+showFilenames, download, copy, buttonLabels, and remember options. Use
 profile=embed to apply embed defaults from folderframe.config.json; otherwise
 the index defaults apply, even inside an iframe. Keyboard shortcuts work after
 the visitor clicks or focuses the embedded gallery.

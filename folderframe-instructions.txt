@@ -617,6 +617,10 @@ Supported options:
     imageMode=fit or imageMode=original
         Override the initial image sizing mode.
 
+    blurredBackground=off or blurredBackground=photos or blurredBackground=all
+        Fill unused viewer space in Fit mode. Off disables the backdrop, photos
+        enables it for photos, and all also uses available video posters.
+
     density=compact, density=comfortable, or density=spacious
         Override the grid thumbnail size.
 
@@ -727,8 +731,8 @@ Basic iframe:
     </style>
 
 The iframe URL accepts the same source, album, view, sort, interval, shuffle,
-autoplay, autorefresh, tv, imageMode, density, controls, showFilenames, download, copy,
-buttonLabels, and remember options. Use
+autoplay, autorefresh, tv, imageMode, blurredBackground, density, controls,
+showFilenames, download, copy, buttonLabels, and remember options. Use
 profile=embed to apply embed defaults from folderframe.config.json; otherwise
 the index defaults apply, even inside an iframe. Keyboard shortcuts work after
 the visitor clicks or focuses the embedded gallery.

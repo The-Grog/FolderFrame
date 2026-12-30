@@ -44,13 +44,14 @@ function clearMediaSource(element) {
 
 function stopViewerSession() {
     if (!viewerSession) return;
+    clearMediaBackdrop();
     rememberViewerVideoMute();
     viewerSession.controller.abort();
     clearTimeout(viewerSession.timer);
     viewerSession = null;
     // Cancel the browser request too, including a streamed server transcode.
     video.pause();
-    video.onended = video.onerror = video.onpause = null;
+    video.onended = video.onerror = video.onpause = video.onloadedmetadata = null;
     clearMediaSource(video);
     video.muted = !controlsEnabled || userVideoMuted;
     btnCompatiblePlayback.hidden = true;
@@ -480,6 +481,7 @@ let slideshowPauseVersion = 0;
 let userVideoMuted = false;
 let slideshowAnimationFrame = null, slideshowStartedAt = 0;
 let uiVisible = true, idleTimer = null, imageMode = 'fit', isGridViewActive = true;
+let blurredBackground = 'off';
 let shuffleEnabled = false, autoRefreshEnabled = true, tvModeEnabled = false;
 const SHUFFLE_HISTORY_LIMIT = 100;
 let shuffleHistory = [];
@@ -975,6 +977,7 @@ let specialImagePool = null;
 
 const $ = (id) => document.getElementById(id);
 const viewport = $('media-viewport');
+const backdropCanvas = $('media-backdrop');
 const container = $('media-container');
 const img = $('gallery-image');
 const video = $('gallery-video');
@@ -1558,6 +1561,7 @@ function applyBrowserPreferences(preferences, persistent) {
     if (!settingsApi.validDurationRange({ ...defaults, ...preferences })) {
         throw new Error(settingsApi.DURATION_RANGE_ERROR);
     }
+    const previous = settingsApi.resolveSettings(galleryConfig, params, undefined, browserPreferences);
     const next = settingsApi.resolveSettings(galleryConfig, params, undefined, preferences);
     if (persistent && (!rememberPreferences || sessionOnly)) {
         retryDurationPreferenceCleanup();
@@ -1578,7 +1582,7 @@ function applyBrowserPreferences(preferences, persistent) {
     browserPreferences = next.preferences;
     reconcileDurationPreferences(next);
     const sessionAlbum = !persistent && albumChanged ? next.settings.album : undefined;
-    applyGalleryOptions(next, sessionAlbum);
+    applyGalleryOptions(next, sessionAlbum, previous);
     return true;
 }
 
@@ -1588,6 +1592,7 @@ function applyDeploymentDefaults(runtime) {
     if (!source || source.url !== activeSource.url) return;
     const params = optionsSearch();
     params.set('source', activeSource.id);
+    const previous = settingsApi.resolveSettings(galleryConfig, params, undefined, browserPreferences);
     const startupAlbum = cfg => settingsApi.resolveSettings(cfg, params).settings.album;
     const newStartingAlbum = hasNavigationAlbum() && startupAlbum(galleryConfig) !== startupAlbum(config);
     galleryConfig = config;
@@ -1612,10 +1617,20 @@ function applyDeploymentDefaults(runtime) {
         const item = config.sources.find(candidate => candidate.id === option.value);
         if (item) option.textContent = item.label;
     }
-    applyGalleryOptions(next);
+    applyGalleryOptions(next, undefined, previous);
 }
 
-function applyGalleryOptions({ settings, source }, sessionAlbum) {
+function applyGalleryOptions({ settings, source }, sessionAlbum, previous) {
+    blurredBackground = settings.blurredBackground;
+    // A display-only preference must not reapply startup choices to a live viewer
+    // (for example, Shuffle may currently be on because of the TV button).
+    if (sessionAlbum === undefined && previous &&
+        Object.keys(settings).every(key => key === 'blurredBackground' || settings[key] === previous.settings[key]) &&
+        Object.keys(source).every(key => source[key] === previous.source[key])) {
+        updateMediaBackdrop();
+        return;
+    }
+    const sizingChanged = imageMode !== settings.imageMode;
     const discoveryChanged = activeSource.discoveryMode !== source.discoveryMode;
     const filtersChanged = settingsApi.FILTER_KEYS.some(key => activeSource[key] !== source[key]);
     const rebuild = discoveryChanged || filtersChanged || galleryViewMode !== settings.view ||
@@ -1634,6 +1649,8 @@ function applyGalleryOptions({ settings, source }, sessionAlbum) {
     refreshInterval = settings.refreshInterval;
     applyGridDensity(settings.gridDensity);
     applyDisplaySettings(settings);
+    if (!isGridViewActive && sizingChanged) applyViewerImageSizing();
+    else updateMediaBackdrop();
     clearAutoRefreshTimer();
     startAutoRefreshTimer();
     updateControlStates();
@@ -1695,6 +1712,7 @@ async function loadConfiguration() {
     sortDateSource = startupSettings.sortDateSource;
     slideshowInterval = startupSettings.interval;
     imageMode = startupSettings.imageMode;
+    blurredBackground = startupSettings.blurredBackground;
     shuffleEnabled = startupSettings.shuffle;
     autoRefreshEnabled = startupSettings.autoRefresh;
     refreshInterval = startupSettings.refreshInterval;
@@ -2370,6 +2388,7 @@ async function scanDirectory(folder = currentFolder, options = {}) {
     const directoryListing = (filePaths, folderNames, ignored) => {
         if (options.signal?.aborted || activeSource !== source) throw resilience.abortError();
         options.listingCache?.directories.set(normalized, { filePaths, folderNames, ignored });
+        options.listingCache?.directoryFolders?.add(normalized);
         // Directory listings have no durations, even after a manifest-backed scan.
         if (persistentVideoDurations.size) {
             for (const file of filePaths) persistentVideoDurations.delete(file);
@@ -3011,8 +3030,12 @@ async function loadGallery({ preserveView = true, forceCacheClear = false, silen
     const manifestMetadata = usesPublishedManifest() ? new Map() : null;
     const filterFolders = new Map();
     const directories = reuseListings ? new Map(galleryDirectories) : new Map();
-    const listingCache = { directories, reuse: reuseListings ? galleryDirectories : null };
+    // A pending Automatic scan can already have resolved individual folders.
+    session.directoryFolders = manifestMetadata && activeSource.thumbnailUrl ? new Set() : null;
+    const listingCache = { directories, reuse: reuseListings ? galleryDirectories : null,
+        directoryFolders: session.directoryFolders };
     let usedManifest = false, usedDirectory = false;
+    let retainedViewer;
     const noteDiscovery = discovery => {
         if (discovery === 'manifest') usedManifest = true;
         if (discovery === 'directory') usedDirectory = true;
@@ -3136,7 +3159,10 @@ async function loadGallery({ preserveView = true, forceCacheClear = false, silen
         const wasGrid = isGridViewActive;
         const changed = JSON.stringify(sortedFiles) !== JSON.stringify(mediaFiles) ||
             JSON.stringify(sortedFolders) !== JSON.stringify(subfolders);
-        const advanceShuffle = preserveView && !wasGrid && shuffleEnabled;
+        // A viewer opened from this scan's preview supersedes its initial grid intent.
+        const previewPublished = progressive && (directFiles.length > 0 || lastPublish > 0);
+        const keepViewerOpen = !wasGrid && (preserveView || previewPublished);
+        const advanceShuffle = keepViewerOpen && shuffleEnabled;
         const retained = replaceMediaFiles(sortedFiles, mediaFiles[currentIndex], { advanceShuffle });
         subfolders = sortedFolders;
         galleryFolderDates = listing.folderDates ?? null;
@@ -3162,7 +3188,8 @@ async function loadGallery({ preserveView = true, forceCacheClear = false, silen
             (usedManifest ? 'Using published library' :
                 `Folders scanned ${new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}`),
             Boolean(result.failedFolders.length));
-        if (!preserveView || (wasGrid && (changed || forceCacheClear || optionsChanged || hiddenChanged)) || !mediaFiles.length) {
+        if ((!preserveView && !keepViewerOpen) || !mediaFiles.length ||
+            (wasGrid && (changed || forceCacheClear || optionsChanged || hiddenChanged))) {
             renderGridView();
         } else if (!wasGrid && !retained) {
             const playback = { automaticPlayback: slideshowPlaying };
@@ -3170,6 +3197,7 @@ async function loadGallery({ preserveView = true, forceCacheClear = false, silen
             else enterFullScreenViewer(currentIndex, playback);
         } else if (!wasGrid) {
             mediaIndex.textContent = `${currentIndex + 1} / ${mediaFiles.length}`;
+            retainedViewer = viewerSession;
         }
         updatePhotoInfoAvailability();
         if (selections.files || selections.folders) {
@@ -3205,11 +3233,14 @@ async function loadGallery({ preserveView = true, forceCacheClear = false, silen
         if (warningOverlay.style.display === 'flex' || (!mediaFiles.length && !subfolders.length)) showWarning(true);
         return false;
     } finally {
+        session.directoryFolders?.clear();
         if (scanSession === session) {
             setRuntimeDiscoveryMode(isManifestOnlySource() ? 'manifest'
                 : usedDirectory ? 'directory'
                 : usedManifest ? 'manifest'
                 : usesPublishedManifest() ? 'pending' : 'directory');
+            // Resolve the retained video's poster using the finalized discovery mode.
+            if (retainedViewer && retainedViewer === viewerSession) updateMediaBackdrop();
             isScanning = false;
             thumbnailGrid.setAttribute('aria-busy', 'false');
             btnRefreshGrid.disabled = btnFileSort.disabled = btnFolderSort.disabled = false;
@@ -4381,7 +4412,7 @@ function showMedia(index, { preservePhotoInfo = false, automaticPlayback = false
         videoMode: 'original', videoFallbackAttempted: false, heicFallbackAttempted: false,
         autoplayMuted: false, autoplayRetried: false };
     viewerSession = session;
-    const loadId = ++mediaLoadId;
+    const loadId = session.loadId = ++mediaLoadId;
     const isCurrent = () => loadId === mediaLoadId && !isGridViewActive && !session.controller.signal.aborted;
     // A later Play click cannot reauthorize an autoplay attempt made before Pause.
     const pauseVersion = slideshowPauseVersion;
@@ -4399,7 +4430,7 @@ function showMedia(index, { preservePhotoInfo = false, automaticPlayback = false
     reclassifiedVideoActive = false;
     cancelSlideshowTimer();
     currentIndex = (index + mediaFiles.length) % mediaFiles.length;
-    const filepath = mediaFiles[currentIndex];
+    const filepath = session.file = mediaFiles[currentIndex];
     let originalCheck;
     let handlingFailure = false;
     const checkOriginal = () => originalCheck ??= originalAvailability(filepath, session.controller.signal);
@@ -4450,6 +4481,13 @@ function showMedia(index, { preservePhotoInfo = false, automaticPlayback = false
             updateMediaActions(filepath, filename, true);
         }
         if (objectUrl) session.controller.signal.addEventListener('abort', () => URL.revokeObjectURL(objectUrl), { once: true });
+        session.backdropVideoReady = false;
+        updateMediaBackdrop();
+        video.onloadedmetadata = () => {
+            if (!isCurrent() || mediaFailed) return;
+            session.backdropVideoReady = true;
+            updateMediaBackdrop();
+        };
         watch();
         video.src = source;
         video.style.display = 'block';
@@ -4546,6 +4584,7 @@ function showMedia(index, { preservePhotoInfo = false, automaticPlayback = false
             img.style.display = 'block'; mediaTitle.textContent = displayName;
             applyImageRotation();
             if (slideshowPlaying) startSlideshowTimer();
+            updateMediaBackdrop(true);
         };
         img.onerror = async () => {
             if (!isCurrent()) return;
@@ -4837,11 +4876,155 @@ function toggleShuffle() {
     savePreferences({ shuffle: shuffleEnabled });
 }
 
+// Bake once per item into a small bitmap. The scaled canvas needs no CSS filter
+// during playback and never holds another full-size copy of the foreground.
+const BACKDROP_LONG_EDGE = 320;
+const BACKDROP_FALLBACK_EDGE = 24;
+const BACKDROP_DELAY = 32;
+const BACKDROP_POSTER_TIMEOUT = 5000;
+
+function drawMediaBackdrop(image, rotation) {
+    const context = backdropCanvas.getContext('2d');
+    if (!context || !image.naturalWidth || !image.naturalHeight) return false;
+    const rotated = rotation % 180 !== 0;
+    const canBlur = 'filter' in context;
+    const limit = canBlur ? BACKDROP_LONG_EDGE : BACKDROP_FALLBACK_EDGE;
+    const scale = Math.min(1, limit / Math.max(image.naturalWidth, image.naturalHeight));
+    const width = Math.max(1, Math.round(image.naturalWidth * scale));
+    const height = Math.max(1, Math.round(image.naturalHeight * scale));
+    backdropCanvas.width = rotated ? height : width;
+    backdropCanvas.height = rotated ? width : height;
+    try {
+        context.save();
+        context.imageSmoothingQuality = 'high';
+        context.translate(backdropCanvas.width / 2, backdropCanvas.height / 2);
+        context.rotate(rotation * Math.PI / 180);
+        const shorterEdge = Math.min(width, height);
+        const radius = shorterEdge * 0.04;
+        // Extend the image past the filter's edge to keep the viewport corners solid.
+        const overscan = canBlur ? 1 + 6 * radius / shorterEdge : 1;
+        if (canBlur) context.filter = `blur(${radius}px)`;
+        context.drawImage(image, -width * overscan / 2, -height * overscan / 2,
+            width * overscan, height * overscan);
+        context.restore();
+        context.fillStyle = 'rgba(0, 0, 0, .46)';
+        context.fillRect(0, 0, backdropCanvas.width, backdropCanvas.height);
+        return true;
+    } catch {
+        backdropCanvas.width = backdropCanvas.height = 1;
+        return false;
+    }
+}
+
+function clearMediaBackdrop() {
+    const state = viewerSession?.backdrop;
+    if (!state) return;
+    clearTimeout(state.timer);
+    state.cancelPoster?.();
+    viewerSession.backdrop = null;
+    backdropCanvas.hidden = true;
+    backdropCanvas.width = backdropCanvas.height = 1;
+}
+
+function loadBackdropPoster(state, paint) {
+    const poster = document.createElement('img');
+    poster.fetchPriority = 'low';
+    poster.decoding = 'async';
+    const timeout = setTimeout(() => finish(false), BACKDROP_POSTER_TIMEOUT);
+    const finish = loaded => {
+        if (!state.cancelPoster) return;
+        state.cancelPoster = null;
+        clearTimeout(timeout);
+        poster.onload = poster.onerror = null;
+        if (loaded) paint(poster);
+        poster.removeAttribute('src');
+    };
+    state.cancelPoster = () => finish(false);
+    poster.onload = () => finish(true);
+    poster.onerror = () => finish(false);
+    poster.src = state.key;
+}
+
+function updateMediaBackdrop(resize = false) {
+    const session = viewerSession;
+    if (!session) return;
+    if (resize && session.backdrop) session.backdrop.width = session.backdrop.height = 0;
+    const photo = isPhotoActive();
+    if (blurredBackground === 'off' || isGridViewActive || mediaFailed ||
+        (!photo && blurredBackground !== 'all')) {
+        clearMediaBackdrop();
+        return;
+    }
+    if (imageMode !== 'fit' || (photo ? !imageReady : !session.backdropVideoReady)) {
+        if (session.backdrop) {
+            session.backdrop.needed = false;
+            backdropCanvas.hidden = true;
+        }
+        return;
+    }
+
+    let key = imageRotation;
+    if (!photo) {
+        if (runtimeDiscoveryMode === 'pending') {
+            // Keep the current poster through refresh, or use one already discovered for this video.
+            key = session.backdrop?.key ?? persistentThumbnailUrls.get(session.file);
+            if (!key && scanSession?.directoryFolders?.size && !scanSession.signal.aborted) {
+                const relative = settingsApi.relativeMediaPath(activeSource, session.file);
+                if (relative && scanSession.directoryFolders.has(parentFolder(relative))) {
+                    key = persistentThumbnailUrl(session.file);
+                }
+            }
+        } else {
+            // Directory sources can use the same thumbnail convention as the grid.
+            key = persistentThumbnailUrls.has(session.file) || runtimeDiscoveryMode === 'directory'
+                ? persistentThumbnailUrl(session.file) : null;
+        }
+        if (!key || key === session.file || isVideoFile(new URL(key).pathname)) {
+            clearMediaBackdrop();
+            return;
+        }
+    }
+    if (session.backdrop?.key !== key) clearMediaBackdrop();
+    const state = session.backdrop ??= { key, timer: null, attempted: false, painted: false };
+    if (!state.width || !state.height) {
+        state.width = viewport.clientWidth;
+        state.height = viewport.clientHeight;
+    }
+    let width = photo ? img.naturalWidth : video.videoWidth;
+    let height = photo ? img.naturalHeight : video.videoHeight;
+    if (photo && imageRotation % 180) [width, height] = [height, width];
+    const scale = Math.min(state.width / width, state.height / height) * (photo ? zoom : 1);
+    const coversViewport = width * scale >= state.width + (photo ? 2 * Math.abs(panX) : 0) - 1 &&
+        height * scale >= state.height + (photo ? 2 * Math.abs(panY) : 0) - 1;
+    state.needed = Boolean(width && height && state.width && state.height && !coversViewport);
+    const hide = !state.needed || !state.painted;
+    if (backdropCanvas.hidden !== hide) backdropCanvas.hidden = hide;
+    if (!state.needed || state.attempted || state.timer !== null) return;
+
+    const current = () => session === viewerSession && session.loadId === mediaLoadId &&
+        session.backdrop === state && !session.controller.signal.aborted;
+    // Give the foreground a paint opportunity before doing decorative work.
+    state.timer = setTimeout(() => {
+        state.timer = null;
+        if (!current() || !state.needed) return;
+        state.attempted = true;
+        const paint = image => {
+            if (!current()) return;
+            if (!state.needed) { state.attempted = false; return; }
+            state.painted = drawMediaBackdrop(image, photo ? key : 0);
+            backdropCanvas.hidden = !state.painted;
+        };
+        if (photo) paint(img);
+        else loadBackdropPoster(state, paint);
+    }, BACKDROP_DELAY);
+}
+
 function applyTransform() {
     container.style.transform = `translate(${panX}px, ${panY}px) scale(${zoom})`;
     const changed = zoom !== 1.0 || panX !== 0 || panY !== 0;
     btnResetZoom.disabled = !changed;
     container.classList.toggle('grabbing-mode', changed);
+    if (blurredBackground !== 'off') updateMediaBackdrop();
 }
 function resetZoomAndPan() { cancelTouchGesture(); zoom = 1.0; panX = 0; panY = 0; applyTransform(); }
 function applyImageRotation() {
@@ -4875,15 +5058,19 @@ function rotateImage() {
     applyImageRotation();
 }
 
-function toggleImageMode() {
-    imageMode = imageMode === 'fit' ? 'original' : 'fit';
-    updateControlStates();
+function applyViewerImageSizing() {
     if (isPhotoActive()) {
         img.classList.remove('mode-fit', 'mode-original');
         img.classList.add(imageMode === 'fit' ? 'mode-fit' : 'mode-original');
         resetZoomAndPan();
         applyImageRotation();
-    }
+    } else if (blurredBackground !== 'off') updateMediaBackdrop();
+}
+
+function toggleImageMode() {
+    imageMode = imageMode === 'fit' ? 'original' : 'fit';
+    updateControlStates();
+    applyViewerImageSizing();
     savePreferences({ imageMode });
 }
 
@@ -5019,6 +5206,7 @@ function bindHideConfirmation() {
 function setupEventListeners() {
     bindHideConfirmation();
     video.addEventListener('volumechange', rememberViewerVideoMute);
+    video.addEventListener('resize', () => { if (blurredBackground === 'all') updateMediaBackdrop(); });
     let aboutPlayback = null;
     hiddenOptions = window.FolderFrameOptions?.init({
         browserContext, applyBrowserPreferences, applyDeploymentDefaults,
@@ -5230,6 +5418,7 @@ function setupEventListeners() {
             sizeOptionsMenu(gridOptionsMenu);
             sizeOptionsMenu(viewerOptionsMenu);
             if (!isGridViewActive && isPhotoActive()) applyImageRotation();
+            if (blurredBackground !== 'off') updateMediaBackdrop(true);
         });
     });
     window.addEventListener('click', event => {
@@ -5304,7 +5493,10 @@ async function toggleTvMode() {
     if (tvModeEnabled) {
         stopWorkerStatusPolling();
         renderWorkerStatus(workerStatusLastPayload);
-        imageMode = 'fit';
+        if (imageMode !== 'fit') {
+            imageMode = 'fit';
+            if (!isGridViewActive) applyViewerImageSizing();
+        }
         setShuffleEnabled(true);
         autoRefreshEnabled = true;
         updateControlStates();
@@ -5542,6 +5734,7 @@ function startSlideshowTimer() {
 
 function handleFullscreenChange() {
     updateFullscreenButton();
+    if (blurredBackground !== 'off') updateMediaBackdrop(true);
     if (!document.fullscreenElement && tvModeEnabled) {
         tvModeEnabled = false;
         stopSlideshow();
