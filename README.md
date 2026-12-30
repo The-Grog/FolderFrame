@@ -859,7 +859,22 @@ video when it can decode a frame. `Family/clip.mov` maps to
 `thumbnails/Family/clip.mov.webp`, published through the existing manifest
 `thumbnailPath`. Posters preserve orientation and aspect ratio, never upscale,
 and use `--size` and `--quality`. Extraction runs sequentially with one FFmpeg
-thread and a bounded timeout; validated output is published atomically.
+thread and a 30-second budget per video. The generator publishes one validated
+poster atomically.
+
+For a known duration, a new poster starts 25% into the video, capped at 10
+seconds. Thumbnail-only scans use FFprobe when a poster needs generating.
+This probe shares the 30-second budget and is skipped for cached posters
+and cached failures. With no usable duration, extraction starts at one
+second. If extraction fails, it tries frame zero. If the initial frame is
+nearly black, it tries one later seek, 10 seconds further in or 75% into the
+video, whichever comes first. For unknown durations the later seek is at 10 seconds. A failed retry
+keeps the first valid frame, and a video with two black candidates still gets
+a poster. The check uses a 32 × 32 grayscale sample and retries only when at
+least 97% of samples are at or below 16 and the average is at or below 18
+on a 0–255 scale. Requiring almost the whole frame to be dark helps preserve
+night footage with visible detail and clips with black bars.
+
 The grid displays the poster with the play/duration badges. Missing or broken
 posters fall back once to the bounded browser video preview. Opening a tile
 still plays the original video.
@@ -872,9 +887,11 @@ cached posters for unchanged videos are retained. The master
 generates posters. Standalone users can pass `--no-video-thumbnails`.
 
 First scans take longer. Subsequent scans reuse posters by source size/mtime
-and generation settings/revision. Missing posters, changed sources, or changed
-size/quality trigger regeneration. Failed attempts are cached; later unchanged
-failures are informational. To retry, change the source/settings or remove its
+and generation settings/revision. The improved frame selection keeps existing
+poster and failure caches valid. It applies when a video is new or changed, a
+poster is missing, or existing rules call for regeneration, such as a change in
+size or quality. Failed attempts are cached. Later unchanged failures are
+informational. To retry, change the source/settings or remove its
 entry from the failure cache (default `thumbnails/.thumbnail-failures.json`;
 Docker: `/config/folderframe-data/thumbnail-failures.json`). Missing FFmpeg is
 reported once per scan without counting each video as a failure; installing it

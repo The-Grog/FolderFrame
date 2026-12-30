@@ -68,9 +68,12 @@ FOLDERFRAME_VIDEO_THUMBNAILS=false (Unraid: Video Thumbnails) or pass
 --no-video-thumbnails to stop new video posters while retaining confirmed
 unchanged posters. FOLDERFRAME_THUMBNAILS=false disables all generation;
 --manifest-only never generates previews. First scans take longer; unchanged
-posters reuse source/settings signatures. Failed attempts remain cached until
-the source/settings change or the corresponding thumbnail-failure cache entry
-is removed. Missing FFmpeg retries automatically after installation. The grid
+posters reuse source/settings signatures after an upgrade. New extractions
+start a quarter of the way into the video (up to 10 seconds), or at one second
+if the duration is unknown. FFprobe can supply duration without a manifest
+when a poster needs generating. A nearly black frame can trigger one later
+capture. Failed attempts remain cached until the source/settings change or the
+corresponding thumbnail-failure cache entry is removed. Missing FFmpeg retries automatically after installation. The grid
 uses posters without loading videos and falls back once to browser previews
 when missing/broken. Thumbnail status totals include images and video posters.
 Originals remain read-only. See README.md for cache paths and details.

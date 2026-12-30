@@ -11,6 +11,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional
@@ -28,44 +29,95 @@ METADATA_CACHE_VERSION = 1
 METADATA_EXTRACTION_REVISION = 1
 VIDEO_DURATION_TIMEOUT = 15
 VIDEO_POSTER_TIMEOUT = 30
+# Frame selection only applies when a poster already needs generating.
 VIDEO_POSTER_REVISION = 1
+VIDEO_POSTER_INITIAL_FRACTION = 0.25
+VIDEO_POSTER_INITIAL_LIMIT = 10.0
+VIDEO_POSTER_UNKNOWN_INITIAL = 1.0
+VIDEO_POSTER_RETRY_DELAY = 10.0
+VIDEO_POSTER_RETRY_FRACTION = 0.75
+VIDEO_POSTER_UNKNOWN_RETRY = 10.0
+VIDEO_POSTER_SEEK_PRECISION = 6
+VIDEO_POSTER_SAMPLE_SIZE = (32, 32)
+VIDEO_POSTER_DARK_PIXEL = 16
+VIDEO_POSTER_DARK_FRACTION = 0.97
+VIDEO_POSTER_DARK_MEAN = 18
 
 
-def generate_video_poster(source, target, ffmpeg_path, size, quality, duration=None):
-    """Decode one frame at a time; validate before atomically publishing it."""
+def generate_video_poster(source, target, ffmpeg_path, size, quality, duration=None, *, ffprobe_path=None):
+    """Decode at most two candidates; atomically publish the better valid frame."""
     from PIL import Image
-    target.parent.mkdir(parents=True, exist_ok=True)
-    if not isinstance(duration, (int, float)) or isinstance(duration, bool) or not math.isfinite(duration):
+
+    deadline = time.monotonic() + VIDEO_POSTER_TIMEOUT
+    if isinstance(duration, (int, float)) and not isinstance(duration, bool):
+        duration = finite_number(duration)
+    else:
         duration = None
-    seek = min(1.0, duration / 4) if duration and duration > 0 else 1.0
-    descriptor, temporary_name = tempfile.mkstemp(prefix=".poster-", suffix=".webp", dir=target.parent)
-    os.close(descriptor)
-    temporary = Path(temporary_name)
-    try:
-        for position in (seek, 0):
-            result = subprocess.run([
-                ffmpeg_path, "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
-                "-threads", "1", "-ss", str(position), "-i", str(source),
-                "-map", "0:v:0", "-frames:v", "1", "-an", "-sn", "-dn",
-                "-vf", f"scale=w='min({size},iw)':h='min({size},ih)':force_original_aspect_ratio=decrease",
-                "-filter_threads", "1", "-c:v", "libwebp", "-threads", "1",
-                "-quality", str(quality), str(temporary),
-            ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                timeout=VIDEO_POSTER_TIMEOUT / 2, check=False)
-            if result.returncode == 0 and temporary.stat().st_size > 0:
-                try:
-                    with Image.open(temporary) as image:
-                        image.load()
-                        if image.format != "WEBP" or min(image.size) <= 0 or max(image.size) > size:
-                            raise ValueError("invalid video poster")
-                    os.replace(temporary, target)
-                    return
-                except (OSError, ValueError):
-                    pass
-            temporary.write_bytes(b"")
-        raise ValueError("FFmpeg could not extract a usable video frame")
-    finally:
-        temporary.unlink(missing_ok=True)
+    if ffprobe_path is not None and (duration is None or duration <= 0):
+        duration = probe_video_duration(source, ffprobe_path)
+    if duration is not None and duration > 0:
+        initial_seek = min(VIDEO_POSTER_INITIAL_LIMIT, duration * VIDEO_POSTER_INITIAL_FRACTION)
+        retry_seek = min(initial_seek + VIDEO_POSTER_RETRY_DELAY, duration * VIDEO_POSTER_RETRY_FRACTION)
+    else:
+        duration = None
+        initial_seek = VIDEO_POSTER_UNKNOWN_INITIAL
+        retry_seek = VIDEO_POSTER_UNKNOWN_RETRY
+    # FFmpeg seeks at microsecond precision. Very short clips may round to zero.
+    initial_seek = round(initial_seek, VIDEO_POSTER_SEEK_PRECISION)
+    retry_seek = round(retry_seek, VIDEO_POSTER_SEEK_PRECISION)
+    target.parent.mkdir(parents=True, exist_ok=True)
+
+    def capture(position, output):
+        timeout = min(VIDEO_POSTER_TIMEOUT / 2, deadline - time.monotonic())
+        if timeout <= 0:
+            return None
+        seconds = f"{position:.{VIDEO_POSTER_SEEK_PRECISION}f}".rstrip("0").rstrip(".")
+        result = subprocess.run([
+            ffmpeg_path, "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+            "-threads", "1", "-ss", seconds, "-i", str(source),
+            "-map", "0:v:0", "-frames:v", "1", "-an", "-sn", "-dn",
+            "-vf", f"scale=w='min({size},iw)':h='min({size},ih)':force_original_aspect_ratio=decrease",
+            "-filter_threads", "1", "-c:v", "libwebp", "-threads", "1",
+            "-quality", str(quality), str(output),
+        ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=timeout, check=False)
+        if result.returncode != 0:
+            return None
+        try:
+            with Image.open(output) as image:
+                if image.format != "WEBP" or min(image.size) <= 0 or max(image.size) > size:
+                    return None
+                histogram = image.resize(VIDEO_POSTER_SAMPLE_SIZE, Image.Resampling.BOX).convert("L").histogram()
+        except (OSError, ValueError):
+            return None
+        pixels = sum(histogram)
+        average = sum(level * count for level, count in enumerate(histogram)) / pixels
+        dark_fraction = sum(histogram[:VIDEO_POSTER_DARK_PIXEL + 1]) / pixels
+        # Require both a very low average and near-black across almost the whole
+        # frame, so ordinary letterboxing or a few night-scene highlights pass.
+        nearly_black = dark_fraction >= VIDEO_POSTER_DARK_FRACTION and average <= VIDEO_POSTER_DARK_MEAN
+        return (not nearly_black, average, -dark_fraction)
+
+    with tempfile.TemporaryDirectory(prefix=".poster-", dir=target.parent) as directory:
+        selected = Path(directory) / "initial.webp"
+        alternate = Path(directory) / "alternate.webp"
+        try:
+            score = capture(initial_seek, selected)
+        except subprocess.TimeoutExpired:
+            if initial_seek == 0:
+                raise
+            score = None
+        if score is None:
+            if initial_seek == 0 or capture(0, alternate) is None:
+                raise ValueError("FFmpeg could not extract a usable video frame")
+            selected = alternate
+        elif not score[0] and retry_seek > initial_seek and (duration is None or retry_seek < duration):
+            try:
+                later_score = capture(retry_seek, alternate)
+            except (OSError, subprocess.SubprocessError):
+                later_score = None
+            if later_score is not None and later_score > score:
+                selected = alternate
+        os.replace(selected, target)
 
 
 EXIF_IFD = 34665
@@ -537,8 +589,8 @@ def generate(media_root: Path, thumb_root: Optional[Path], size: int, quality: i
     expected_sidecars = set()
     discovery_errors = []
     metadata_enumeration_errors = []
-    ffprobe_path = shutil.which("ffprobe") if metadata_enabled else None
     ffmpeg_path = shutil.which("ffmpeg") if thumbnails and video_thumbnails else None
+    ffprobe_path = shutil.which("ffprobe") if metadata_enabled or ffmpeg_path else None
     poster_settings = {"revision": VIDEO_POSTER_REVISION, "size": size, "quality": quality}
     if thumbnails and video_thumbnails and not ffmpeg_path:
         print("Video posters unavailable: FFmpeg is not installed; browser video previews remain available. Install FFmpeg and scan again to backfill posters.")
@@ -629,7 +681,8 @@ def generate(media_root: Path, thumb_root: Optional[Path], size: int, quality: i
                             retained_failures[relative] = failure_key
                         else:
                             try:
-                                generate_video_poster(source, target, ffmpeg_path, size, quality, duration)
+                                generate_video_poster(source, target, ffmpeg_path, size, quality, duration,
+                                    ffprobe_path=None if metadata_enabled else ffprobe_path)
                                 entry = thumbnail_cache_record(relative, signature, target)
                                 if entry is None:
                                     raise OSError("could not validate generated poster")
