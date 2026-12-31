@@ -184,8 +184,11 @@ the confirmation message while the hidden list remains unchanged. Folder
 exclusions cover new descendants as well as existing ones. The library root cannot be
 hidden.
 
-**Gallery Options → Hidden Items** lists manual exclusions by library. Filter
-the view to All, Files, or Folders. Use Actions to copy names or relative paths,
+**Gallery Options → Hidden Items** lists manual exclusions by library and
+scope. **This browser** lists browser exclusions, and **Deployment defaults**
+lists shared exclusions. A browser entry covered by a shared exclusion is
+marked **Also hidden on all devices**. Filter the view to All, Files, or
+Folders. Use Actions to copy names or relative paths,
 paste a list for review, or restore selected or all entries. Use one item per
 line and append `/` to folder paths. Windows-style relative paths are accepted.
 Bare filenames are matched against listings already available in the browser.

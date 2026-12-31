@@ -6280,7 +6280,7 @@ async function openOptionsFixture(config, options = {}) {
     let hooks;
     const app = await boot({ ...options, config, optionsApi: { init(value) { hooks = value; } } });
     app.get('select-source').options = [];
-    let focused = null;
+    let focused = null, clipboardText;
     class Element {
         constructor(tag = 'div') {
             this.tag = tag; this.children = []; this.attributes = {}; this.value = ''; this.hidden = false;
@@ -6333,6 +6333,7 @@ async function openOptionsFixture(config, options = {}) {
     const remote = () => ({ revision: String(revision), runtime, saved: runtime, managed: {} });
     const context = vm.createContext({
         window: { FolderFrameSettings: api, confirm: () => true }, location: { href: base },
+        navigator: { clipboard: { writeText: async text => { clipboardText = text; } } },
         document: { getElementById: get, createElement: tag => new Element(tag) },
         Option: class extends Element { constructor(text, value) { super('option'); this.textContent = text; this.value = value; } },
         AbortController, setTimeout, clearTimeout,
@@ -6372,7 +6373,7 @@ async function openOptionsFixture(config, options = {}) {
             byId('rail').children.find(button => button.textContent === section).onclick();
         }
     };
-    return { app, open, byId, field, edit, navigate, focused: () => focused };
+    return { app, open, byId, field, edit, navigate, focused: () => focused, copied: () => clipboardText };
 }
 
 
@@ -6585,6 +6586,60 @@ test('browser Undo can still restore a newly hidden item in session-only mode', 
     await app.get('btn-hidden-undo').onclick();
     assert.deepEqual(app.state().mediaFiles.map(url => url.split('/').pop()), ['A.jpg', 'B.jpg']);
     assert.equal([...app.saved.keys()].some(key => key.startsWith('folderframe.hidden:')), false);
+});
+
+test('Hidden Items lists, exports, and saves only the current scope while marking overlapping hides', async () => {
+    let shared = { ...typedHidden(['Both.jpg', 'Shared.jpg'], ['Trip']), revision: 'original' };
+    const posts = [];
+    const fixture = await openOptionsFixture(normalizeConfigCopy({ allowHide: true }), {
+        mediaEntries: ['Both.jpg', 'Shared.jpg', 'Local.jpg'],
+        hiddenDocument: shared,
+        fetchHandler: async (url, options) => {
+            if (!url.endsWith('/hidden-files')) return { ok: true, text: async () => '' };
+            if (options.method === 'POST') {
+                posts.push(JSON.parse(options.body));
+                shared = { ...typedHidden(['Both.jpg'], ['Trip']), revision: 'updated' };
+            }
+            return { ok: true, json: async () => shared };
+        }
+    });
+    const { app, byId } = fixture;
+    const key = vm.runInContext('hiddenStorage(activeSource).key', app.context);
+    app.saved.set(key, browserHiddenRecord(['Both.jpg', 'Local.jpg', 'Trip/Inside.jpg', 'Trip 2025/Outside.jpg']));
+    await app.get('btn-refresh-grid').listeners.click();
+    await fixture.open();
+    fixture.navigate('Hidden Items');
+    const rows = () => byId('fields').find(node => node.className === 'hidden-list').children;
+    const rowPaths = () => rows().filter(node => node.className === 'hidden-item-row')
+        .map(node => node.children[0].attributes['aria-label'].slice('Select '.length));
+    const row = path => rows().find(node => node.children[0]?.attributes['aria-label'] === 'Select ' + path);
+    const action = label => byId('fields').find(node => node.tag === 'button' && node.textContent === label);
+    const sharedMark = path => row(path).find(node => node.tag === 'small' && node.textContent.includes('Also hidden on all devices'));
+    const unhide = path => row(path).find(node => node.textContent === 'Unhide').onclick();
+
+    assert.deepEqual(rowPaths(), ['Both.jpg', 'Local.jpg', 'Trip 2025/Outside.jpg', 'Trip/Inside.jpg']);
+    assert.ok(sharedMark('Both.jpg'));
+    assert.ok(sharedMark('Trip/Inside.jpg'));
+    assert.equal(sharedMark('Trip 2025/Outside.jpg'), null);
+    await action('Copy entire list').onclick();
+    assert.deepEqual(fixture.copied().split('\n'), rowPaths());
+    unhide('Both.jpg');
+    await byId('save').onclick();
+    assert.deepEqual(JSON.parse(app.saved.get(key)).files, ['Local.jpg', 'Trip/Inside.jpg', 'Trip 2025/Outside.jpg']);
+    assert.equal(app.state().mediaFiles.some(url => url.endsWith('/Both.jpg')), false);
+    assert.deepEqual(posts, []);
+
+    byId('deployment').onclick();
+    await new Promise(setImmediate);
+    assert.deepEqual(rowPaths(), ['Both.jpg', 'Shared.jpg', 'Trip/']);
+    await action('Copy entire list').onclick();
+    assert.deepEqual(fixture.copied().split('\n'), rowPaths());
+    const before = app.saved.get(key);
+    unhide('Shared.jpg');
+    await byId('save').onclick();
+    assert.deepEqual(posts, [{ revision: 'original', changes: { photos: { add: [], remove: ['Shared.jpg'] } } }]);
+    assert.equal(app.saved.get(key), before);
+    assert.ok(app.state().mediaFiles.some(url => url.endsWith('/Shared.jpg')));
 });
 
 test('Hidden Items keeps browser drafts when storage changes in another tab', async () => {

@@ -1303,7 +1303,8 @@ button, select, .media-error-actions a { touch-action:manipulation; }
 .hidden-item-caption strong { display:flex; gap:6px; align-items:center; }
 .hidden-item-caption small { display:block; color:#b9b9bf; }
 .hidden-folder-icon { color:#60a5fa; display:inline-flex; }
-.hidden-select-all { display:flex; gap:8px; align-items:center; }
+.hidden-panel input[type="checkbox"] { width:16px; height:16px; margin:0; flex:none; }
+.hidden-select-all { display:flex; justify-self:start; align-items:center; gap:8px; min-height:36px; padding-inline:9px; }
 .hidden-action-menu summary { cursor:pointer; width:max-content; padding:6px 10px; border:1px solid #44444c; border-radius:6px; }
 .hidden-action-menu .hidden-actions { margin-top:6px; }
 .hidden-import { display:grid; gap:8px; }
@@ -1348,7 +1349,7 @@ button, select, .media-error-actions a { touch-action:manipulation; }
 .options-row.pair { grid-template-columns:1.2fr 1fr; }
 .options-row > *, #options-dialog input, #options-dialog select { min-width:0; }
 .options-row > .options-field-note { grid-column:1/-1; }
-#options-dialog select, #options-dialog input {
+#options-dialog select, #options-dialog input:not([type="checkbox"]) {
     display:block; width:100%; box-sizing:border-box; min-height:38px; padding:6px 9px;
     border:1px solid #49494e; border-radius:6px; background:#252528; color:#f3f3f4; font:13px system-ui;
 }
@@ -1382,7 +1383,7 @@ button, select, .media-error-actions a { touch-action:manipulation; }
     #options-scope { order:3; width:100%; }
     #options-scope button { flex:1; padding:8px 3px; font-size:12px; }
     #options-status { flex-basis:100%; }
-    #options-dialog input, #options-dialog select { font-size:16px; min-height:42px; }
+    #options-dialog input:not([type="checkbox"]), #options-dialog select { font-size:16px; min-height:42px; }
     .options-row:not(.pair) { grid-template-columns:1fr; }
 }
 @media(max-width:390px) { .options-row.pair { grid-template-columns:1fr; } }
